@@ -1,7 +1,8 @@
 import React, { useState } from "react";
-import { useNavigate, Link } from "react-router-dom";
+import { useNavigate, useLocation, Link } from "react-router-dom";
 import { ArrowRight } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
+import { safeRedirectPath } from "@/lib/redirect";
 import Logo from "@/components/Logo";
 
 // Only emails are shown to the user. Passwords are never bundled into the client,
@@ -12,6 +13,7 @@ const showDemoHint = process.env.REACT_APP_SHOW_DEMO_HINT === "true";
 
 export default function Login() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { login } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -24,7 +26,9 @@ export default function Login() {
     setLoading(true);
     const r = await login(email, password);
     setLoading(false);
-    if (r.ok) navigate("/");
+    // Return to the page ProtectedRoute interrupted, or the dashboard when this tab simply
+    // opened /login. safeRedirectPath keeps that target same-origin.
+    if (r.ok) navigate(safeRedirectPath(location.state?.from), { replace: true });
     else setError(r.error);
   }
 

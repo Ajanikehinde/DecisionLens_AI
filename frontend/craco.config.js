@@ -60,6 +60,25 @@ let webpackConfig = {
   },
 };
 
+// Jest resolves the same "@/..." alias the bundler uses, so tests import modules by the
+// path the application itself uses. Without this mapping, @/lib/... is unresolvable under
+// react-scripts test. Test-only: the webpack alias above is untouched.
+//
+// react-router 7 ships a "react-router/dom" subpath through package "exports", which the
+// Jest resolver bundled with react-scripts 5 does not understand. Webpack does, so the app
+// builds; only tests need the explicit file mapping.
+webpackConfig.jest = {
+  configure: (jestConfig) => ({
+    ...jestConfig,
+    moduleNameMapper: {
+      ...(jestConfig.moduleNameMapper || {}),
+      "^react-router/dom$":
+        "<rootDir>/node_modules/react-router/dist/development/dom-export.js",
+      "^@/(.*)$": "<rootDir>/src/$1",
+    },
+  }),
+};
+
 webpackConfig.devServer = (devServerConfig) => {
   // Add health check endpoints if enabled
   if (config.enableHealthCheck && setupHealthEndpoints && healthPluginInstance) {

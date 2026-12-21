@@ -9,7 +9,24 @@ import {
   readPending,
   savePending,
 } from "@/lib/chatRecovery";
-import { Send, Sparkles, Bot, User, AlertTriangle, RotateCcw } from "lucide-react";
+import {
+  clearView,
+  historyToMessages,
+  pickTarget,
+  pruneViewsForOtherUsers,
+  readView,
+  saveView,
+} from "@/lib/chatSessions";
+import {
+  Send,
+  Sparkles,
+  Bot,
+  User,
+  AlertTriangle,
+  RotateCcw,
+  Plus,
+  MessageSquare,
+} from "lucide-react";
 import Markdown from "@/components/Markdown";
 
 const SUGGESTIONS = [
@@ -43,6 +60,18 @@ const CONFLICT_COPY =
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// A short, locale-aware label for a saved conversation. Relative to today so the common
+// case ("14:32") stays readable without a date-formatting dependency.
+function formatWhen(ts) {
+  if (!ts) return "";
+  const when = new Date(ts);
+  if (Number.isNaN(when.getTime())) return "";
+  if (when.toDateString() === new Date().toDateString()) {
+    return when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  return when.toLocaleDateString();
 }
 
 /*
@@ -186,7 +215,16 @@ export default function AIChat() {
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [sessionId, setSessionId] = useState(null);
+  // A provider call is in flight. It outlives a conversation switch, so the composer stays
+  // locked until it settles even if the user is now reading another conversation.
   const [loading, setLoading] = useState(false);
+  // A history read is in flight (initial restore or an explicit switch).
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [booted, setBooted] = useState(false);
+  const [sessions, setSessions] = useState([]);
+  const [sessionsError, setSessionsError] = useState(null);
+  const [historyError, setHistoryError] = useState(null);
+
   const scrollRef = useRef(null);
   const navigate = useNavigate();
   const { user } = useAuth();
@@ -195,12 +233,47 @@ export default function AIChat() {
   // no safe scope, so nothing is stored or replayed.
   const userId = user && user.id ? user.id : null;
 
+  // Monotonic view token. Every asynchronous result captures the value it started under and
+  // refuses to write conversation state if the user has since switched conversation,
+  // started a new chat, or signed out. Without this, a slow history read or an in-flight
+  // reply could land in whichever conversation happens to be open now.
+  const viewTokenRef = useRef(0);
+  const sessionIdRef = useRef(null);
+
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
-  }, [messages, loading]);
+  }, [messages, loading, historyLoading]);
+
+  const refreshSessions = useCallback(async () => {
+    try {
+      const r = await api.get("/chat-sessions/list");
+      const list = Array.isArray(r.data) ? r.data.filter((s) => s && s.session_id) : [];
+      setSessions(list);
+      setSessionsError(null);
+      return list;
+    } catch (e) {
+      if (e.response?.status !== 401) {
+        setSessionsError("Could not load your saved conversations.");
+      }
+      return null;
+    }
+  }, []);
+
+  const selectSession = useCallback(
+    (id) => {
+      sessionIdRef.current = id;
+      setSessionId(id);
+      if (userId && id) saveView(userId, { mode: "session", sessionId: id });
+    },
+    [userId],
+  );
 
   const applyOutcome = useCallback(
-    (outcome, ctx) => {
+    (outcome, ctx, token) => {
+      // Late results from a conversation the user has left are kept out of the UI. The turn
+      // itself is still stored server-side, so reopening that conversation shows it.
+      const current = viewTokenRef.current === token;
+
       // A retry replaces the previous failure for the same request id, so repeated attempts
       // never pile up error bubbles.
       const withoutThisError = (list) =>
@@ -208,41 +281,51 @@ export default function AIChat() {
 
       if (outcome.kind === "ok") {
         clearPending(userId);
-        setSessionId(outcome.sessionId);
-        setMessages((m) => [
-          ...withoutThisError(m),
-          { role: "assistant", content: outcome.reply, key: `a-${ctx.requestId}` },
-        ]);
+        if (current) {
+          const next = outcome.sessionId || sessionIdRef.current;
+          if (next) selectSession(next);
+          setMessages((m) => [
+            ...withoutThisError(m),
+            { role: "assistant", content: outcome.reply, key: `a-${ctx.requestId}` },
+          ]);
+        }
+        // A new session may have appeared, or an existing one moved to the top. Refreshing
+        // the rail never changes which conversation is open.
+        refreshSessions();
         return;
       }
 
       if (outcome.kind === "limit") {
         // The message was never accepted, so there is nothing to recover.
         clearPending(userId);
-        setMessages((m) => [
-          ...withoutThisError(m),
-          {
-            role: "limit",
-            content: outcome.limit.message,
-            limit: outcome.limit,
-            key: `l-${ctx.requestId}`,
-          },
-        ]);
+        if (current) {
+          setMessages((m) => [
+            ...withoutThisError(m),
+            {
+              role: "limit",
+              content: outcome.limit.message,
+              limit: outcome.limit,
+              key: `l-${ctx.requestId}`,
+            },
+          ]);
+        }
         return;
       }
 
       if (outcome.kind === "conflict") {
         clearPending(userId);
-        setMessages((m) => [
-          ...withoutThisError(m),
-          {
-            role: "error",
-            content: CONFLICT_COPY,
-            key: `e-${ctx.requestId}`,
-            requestId: ctx.requestId,
-            canRetry: false,
-          },
-        ]);
+        if (current) {
+          setMessages((m) => [
+            ...withoutThisError(m),
+            {
+              role: "error",
+              content: CONFLICT_COPY,
+              key: `e-${ctx.requestId}`,
+              requestId: ctx.requestId,
+              canRetry: false,
+            },
+          ]);
+        }
         return;
       }
 
@@ -262,71 +345,227 @@ export default function AIChat() {
           ? "This answer is taking longer than expected. Check again to pick it up."
           : GENERIC_ERROR);
 
-      setMessages((m) => [
-        ...withoutThisError(m),
-        {
-          role: "error",
-          content,
-          key: `e-${ctx.requestId}`,
-          requestId: ctx.requestId,
-          sourceMessage: ctx.message,
-          sessionId: ctx.sessionId,
-          canRetry,
-          attempt: outcome.attempt,
-          maxAttempts: outcome.maxAttempts,
-        },
-      ]);
+      if (current) {
+        setMessages((m) => [
+          ...withoutThisError(m),
+          {
+            role: "error",
+            content,
+            key: `e-${ctx.requestId}`,
+            requestId: ctx.requestId,
+            sourceMessage: ctx.message,
+            sessionId: ctx.sessionId,
+            canRetry,
+            attempt: outcome.attempt,
+            maxAttempts: outcome.maxAttempts,
+          },
+        ]);
+      }
     },
-    [userId],
+    [userId, selectSession, refreshSessions],
   );
 
-  // Reconcile a submission that outlived the page. The status is read first so an outcome
-  // that is already settled costs no provider call; only an unsettled turn is handed back
-  // to the server, which is what makes a reload safe rather than a duplicate submission.
+  /*
+   * One orchestrator per account, not one effect per concern.
+   *
+   * Restoring history and reconciling an interrupted request both want to decide what the
+   * page shows, so they must not race. The order is deliberate:
+   *   1. load the session list (the rail),
+   *   2. if a submission outlived the tab, reconcile it and reload what the server stored,
+   *   3. otherwise reopen the remembered conversation, or the most recent one.
+   */
   useEffect(() => {
-    if (!userId) return undefined;
+    if (!userId) {
+      viewTokenRef.current += 1;
+      sessionIdRef.current = null;
+      setMessages([]);
+      setInput("");
+      setSessionId(null);
+      setSessions([]);
+      setSessionsError(null);
+      setHistoryError(null);
+      setHistoryLoading(false);
+      setLoading(false);
+      setBooted(false);
+      return undefined;
+    }
 
     // A key belonging to another account must never survive on a shared tab.
     prunePendingForOtherUsers(userId);
-    const saved = readPending(userId);
-    if (!saved) return undefined;
+    pruneViewsForOtherUsers(userId);
 
     let cancelled = false;
-    const ctx = {
-      requestId: saved.requestId,
-      message: saved.message,
-      sessionId: saved.sessionId || null,
-    };
+    const token = ++viewTokenRef.current;
+    const isCurrent = () => !cancelled && viewTokenRef.current === token;
 
-    // Restore what the user saw, so an interrupted turn is not silently swallowed.
-    setMessages([{ role: "user", content: ctx.message, key: ctx.requestId }]);
-    if (ctx.sessionId) setSessionId(ctx.sessionId);
-    setLoading(true);
+    setBooted(false);
+    setHistoryLoading(true);
+    setHistoryError(null);
+    setSessionsError(null);
+    // No in-flight work can belong to the account that just signed in, so a flag left set
+    // by the previous account's cancelled effect must not lock the composer.
+    setLoading(false);
 
     (async () => {
-      const outcome = await lookupOnce(ctx.requestId);
-      if (cancelled) return;
-
-      // Terminal outcomes (answered, failed, conflict) are shown as they are: a message that
-      // already failed must not spend another attempt just because the page was reloaded.
-      // An unsettled one is handed back to the server with the SAME request id, because a
-      // read cannot advance it: the server resumes a turn whose worker died, and answers
-      // 409 `request_in_flight` for one that is genuinely still running, which we then
-      // watch. Either way no duplicate work is launched.
-      let settled = outcome;
-      if (outcome.kind === "pending" || outcome.kind === "missing") {
-        settled = await submitTurn(ctx);
-        if (cancelled) return;
+      // 1. The conversation rail. Best effort: chat still works if the list cannot load.
+      let list = [];
+      try {
+        const r = await api.get("/chat-sessions/list");
+        list = Array.isArray(r.data) ? r.data.filter((s) => s && s.session_id) : [];
+        if (!isCurrent()) return;
+        setSessions(list);
+      } catch (e) {
+        if (!isCurrent()) return;
+        setSessions([]);
+        if (e.response?.status !== 401) {
+          setSessionsError("Could not load your saved conversations.");
+        }
       }
 
-      applyOutcome(settled, ctx);
-      if (!cancelled) setLoading(false);
+      // 2. An unfinished turn outranks an ordinary restore: it is work the user already
+      // paid for. The status is read first so a settled outcome costs no provider call;
+      // only an unsettled one is handed back to the server, which decides whether to
+      // resume it or answer 409 for a worker that is genuinely still running.
+      const pending = readPending(userId);
+      if (pending) {
+        const ctx = {
+          requestId: pending.requestId,
+          message: pending.message,
+          sessionId: pending.sessionId || null,
+        };
+
+        setMessages([{ role: "user", content: ctx.message, key: ctx.requestId }]);
+        if (ctx.sessionId) selectSession(ctx.sessionId);
+        setLoading(true);
+
+        let settled;
+        try {
+          settled = await lookupOnce(ctx.requestId);
+          if (settled.kind === "pending" || settled.kind === "missing") {
+            settled = await submitTurn(ctx);
+          }
+        } catch (e) {
+          settled = errorOutcome(e);
+        }
+
+        // Always applied under the captured token: if the user moved on while this was
+        // resolving, the outcome is not pasted into the conversation they are reading.
+        applyOutcome(settled, ctx, token);
+
+        // Replace the optimistic view with what the server actually stored. This matters
+        // for a mid-conversation reload, where the recovery path only knows the single
+        // interrupted message and would otherwise hide the earlier turns.
+        const settledSession =
+          settled.kind === "ok" ? settled.sessionId : ctx.sessionId;
+        if (settledSession && isCurrent()) {
+          try {
+            const rows = await api.get(`/chat/${settledSession}`);
+            if (isCurrent() && Array.isArray(rows.data)) {
+              selectSession(settledSession);
+              setMessages(historyToMessages(rows.data));
+            }
+          } catch {
+            // Keep the reconciled view; it is already correct for this turn.
+          }
+        }
+
+        // Only the run that still owns the view may unlock the composer; a superseded run
+        // must not report work it no longer controls as finished.
+        if (isCurrent()) {
+          setLoading(false);
+          setHistoryLoading(false);
+          setBooted(true);
+        }
+        return;
+      }
+
+      // 3. Ordinary restore: remembered selection, else the newest conversation, else blank.
+      const target = pickTarget(list, readView(userId));
+
+      if (target.mode === "new") {
+        sessionIdRef.current = null;
+        setSessionId(null);
+        setMessages([]);
+        if (isCurrent()) {
+          setHistoryLoading(false);
+          setBooted(true);
+        }
+        return;
+      }
+
+      try {
+        const r = await api.get(`/chat/${target.sessionId}`);
+        if (!isCurrent()) return;
+        const rows = Array.isArray(r.data) ? r.data : [];
+        selectSession(target.sessionId);
+        setMessages(historyToMessages(rows));
+      } catch (e) {
+        if (!isCurrent()) return;
+        // A conversation that no longer exists (or a transient failure) must not leave the
+        // page pointing at something it cannot show.
+        sessionIdRef.current = null;
+        setSessionId(null);
+        setMessages([]);
+        clearView(userId);
+        if (e.response?.status !== 401) {
+          setHistoryError("That conversation could not be loaded.");
+        }
+      }
+
+      if (isCurrent()) {
+        setHistoryLoading(false);
+        setBooted(true);
+      }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [userId, applyOutcome]);
+  }, [userId, applyOutcome, selectSession]);
+
+  // Switch to a saved conversation. Allowed while a reply is still in flight: the reply
+  // belongs to its own session and is shown when that conversation is reopened, never here.
+  async function openSession(targetSessionId) {
+    if (!userId || !targetSessionId || historyLoading) return;
+    if (targetSessionId === sessionIdRef.current) return;
+    const token = ++viewTokenRef.current;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const r = await api.get(`/chat/${targetSessionId}`);
+      if (viewTokenRef.current !== token) return;
+      const rows = Array.isArray(r.data) ? r.data : [];
+      selectSession(targetSessionId);
+      setMessages(historyToMessages(rows));
+      // An unresolved turn from an earlier view is no longer what the user is looking at.
+      // While one is actively in flight the pending entry is kept, so a reload can recover it.
+      if (!loading) clearPending(userId);
+    } catch (e) {
+      if (viewTokenRef.current === token && e.response?.status !== 401) {
+        setHistoryError("That conversation could not be loaded.");
+      }
+    } finally {
+      if (viewTokenRef.current === token) {
+        setHistoryLoading(false);
+        setBooted(true);
+      }
+    }
+  }
+
+  // Explicit blank slate. Previous conversations stay in the rail and in MongoDB; the view
+  // is recorded as "new" so a refresh does not silently reopen older history.
+  function startNewChat() {
+    if (!userId || loading) return;
+    viewTokenRef.current += 1;
+    sessionIdRef.current = null;
+    setSessionId(null);
+    setMessages([]);
+    setInput("");
+    setHistoryError(null);
+    setBooted(true);
+    saveView(userId, { mode: "new" });
+    clearPending(userId);
+  }
 
   async function attempt(ctx) {
     if (!userId) return;
@@ -340,7 +579,7 @@ export default function AIChat() {
     });
     try {
       const outcome = await submitTurn(ctx);
-      applyOutcome(outcome, ctx);
+      applyOutcome(outcome, ctx, ctx.token ?? viewTokenRef.current);
     } finally {
       // The composer must never stay locked because of an unexpected throw.
       setLoading(false);
@@ -348,21 +587,28 @@ export default function AIChat() {
   }
 
   function send(message) {
-    if (!message.trim() || loading) return;
+    const text = typeof message === "string" ? message : "";
+    if (!text.trim() || loading || historyLoading || !userId) return;
     const requestId = newRequestId();
-    setMessages((m) => [...m, { role: "user", content: message, key: requestId }]);
+    setMessages((m) => [...m, { role: "user", content: text, key: requestId }]);
     setInput("");
-    attempt({ requestId, message, sessionId });
+    attempt({
+      requestId,
+      message: text,
+      sessionId: sessionIdRef.current,
+      token: viewTokenRef.current,
+    });
   }
 
   // Retry reuses the original request id, so the server continues the same user message
   // instead of creating a duplicate one.
   function retry(m) {
-    if (loading || !m.requestId) return;
+    if (loading || !m.requestId || m.history) return;
     attempt({
       requestId: m.requestId,
-      message: m.sourceMessage,
-      sessionId: m.sessionId,
+      message: m.sourceMessage || m.content,
+      sessionId: m.sessionId ?? sessionIdRef.current,
+      token: viewTokenRef.current,
     });
   }
 
@@ -371,9 +617,11 @@ export default function AIChat() {
     send(input);
   }
 
+  const busy = loading || historyLoading;
+
   return (
     <div className="h-[calc(100vh-8rem)] flex flex-col" data-testid="ai-chat-page">
-      <div className="flex items-end justify-between mb-4">
+      <div className="flex flex-wrap items-end justify-between gap-3 mb-4">
         <div>
           <div className="label-eyebrow">Copilot</div>
           <h1 className="font-sora text-3xl font-semibold mt-1 flex items-center gap-2">
@@ -381,154 +629,249 @@ export default function AIChat() {
             AI Chat
           </h1>
           <p className="text-slate-400 text-sm mt-1">
-            Powered by Gemini 2.5 · Multi-turn session
+            Powered by Gemini 2.5 · History restored across reloads
           </p>
         </div>
-        <div className="text-xs font-mono text-slate-500">
-          {sessionId ? `session: ${sessionId.slice(0, 8)}` : "new session"}
+        <div className="flex items-center gap-2">
+          <div className="text-xs font-mono text-slate-500" data-testid="chat-session-label">
+            {sessionId ? `session: ${sessionId.slice(0, 8)}` : "new session"}
+          </div>
+          <button
+            type="button"
+            onClick={startNewChat}
+            disabled={busy}
+            className="btn btn-secondary !py-1.5 !px-3 text-xs disabled:opacity-60"
+            data-testid="chat-new"
+          >
+            <Plus size={13} /> New Chat
+          </button>
         </div>
       </div>
 
-      <div className="card flex-1 flex flex-col overflow-hidden">
-        <div
-          ref={scrollRef}
-          className="flex-1 overflow-y-auto p-6 space-y-4"
-          data-testid="chat-messages"
+      <div className="flex-1 flex flex-col lg:flex-row gap-4 min-h-0">
+        <aside
+          className="card lg:w-64 shrink-0 flex flex-col overflow-hidden max-h-44 lg:max-h-none"
+          data-testid="chat-history"
         >
-          {messages.length === 0 && (
-            <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto">
-              <div className="w-14 h-14 rounded-2xl bg-violet-600/10 border border-violet-500/30 flex items-center justify-center mb-4 glow-violet">
-                <Sparkles size={22} className="text-violet-300" />
+          <div className="px-4 py-2.5 border-b border-white/5 flex items-center justify-between">
+            <span className="label-eyebrow">Conversations</span>
+            {sessions.length > 0 && (
+              <span className="text-[10px] font-mono text-slate-500">{sessions.length}</span>
+            )}
+          </div>
+          <div className="flex-1 overflow-y-auto p-2 space-y-1">
+            {sessionsError && (
+              <div className="p-2" data-testid="chat-history-error">
+                <p className="text-xs text-amber-200">{sessionsError}</p>
+                <button
+                  type="button"
+                  onClick={refreshSessions}
+                  className="btn btn-secondary mt-2 !py-1 !px-2 text-xs"
+                  data-testid="chat-history-retry"
+                >
+                  Retry
+                </button>
               </div>
-              <h3 className="font-sora text-lg font-semibold">
-                Ask DecisionLens AI anything.
-              </h3>
-              <p className="text-slate-400 text-sm mt-1 mb-6">
-                Frame decisions, run pre-mortems, get critique. Try a starter ↓
+            )}
+            {!sessionsError && sessions.length === 0 && (
+              <p className="px-2 py-3 text-xs text-slate-500" data-testid="chat-history-empty">
+                {historyLoading ? "Loading…" : "No saved conversations yet."}
               </p>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 w-full">
-                {SUGGESTIONS.map((s, i) => (
-                  <button
-                    key={i}
-                    onClick={() => send(s)}
-                    className="card p-3 text-left text-sm text-slate-300 hover:border-violet-500/30 transition-colors"
-                    data-testid={`chat-suggestion-${i}`}
-                  >
-                    {s}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-          {messages.map((m, i) => (
-            <div
-              key={m.key || i}
-              className={`flex gap-3 ${
-                m.role === "user" ? "justify-end" : "justify-start"
-              }`}
-              data-testid={`chat-msg-${i}`}
-            >
-              {(m.role === "assistant" || m.role === "error" || m.role === "limit") && (
-                <div
-                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                    m.role === "error"
-                      ? "bg-red-500/15 border border-red-500/30"
-                      : m.role === "limit"
-                        ? "bg-amber-500/15 border border-amber-500/30"
-                        : "bg-violet-600/15 border border-violet-500/30"
+            )}
+            {sessions.map((s) => {
+              const selected = s.session_id === sessionId;
+              return (
+                <button
+                  type="button"
+                  key={s.session_id}
+                  onClick={() => openSession(s.session_id)}
+                  disabled={historyLoading}
+                  aria-current={selected ? "true" : undefined}
+                  data-testid="chat-session-item"
+                  data-selected={selected ? "true" : "false"}
+                  className={`w-full text-left px-2.5 py-2 rounded-lg border transition-colors disabled:opacity-60 ${
+                    selected
+                      ? "bg-violet-600/15 border-violet-500/30 text-white"
+                      : "border-transparent text-slate-300 hover:bg-white/5"
                   }`}
                 >
-                  {m.role === "error" ? (
-                    <AlertTriangle size={14} className="text-red-300" />
-                  ) : m.role === "limit" ? (
-                    <AlertTriangle size={14} className="text-amber-300" />
+                  <span className="flex items-start gap-2">
+                    <MessageSquare
+                      size={12}
+                      className={`mt-0.5 shrink-0 ${
+                        selected ? "text-violet-300" : "text-slate-500"
+                      }`}
+                    />
+                    <span className="min-w-0">
+                      <span className="block text-xs truncate">
+                        {s.preview || "Conversation"}
+                      </span>
+                      <span className="block text-[10px] text-slate-500">
+                        {formatWhen(s.last_ts)}
+                      </span>
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </aside>
+
+        <div className="card flex-1 flex flex-col overflow-hidden min-h-0">
+          <div
+            ref={scrollRef}
+            className="flex-1 overflow-y-auto p-6 space-y-4"
+            data-testid="chat-messages"
+          >
+            {historyError && (
+              <div
+                className="card border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-200"
+                data-testid="chat-history-warning"
+              >
+                {historyError}
+              </div>
+            )}
+            {!booted && historyLoading && (
+              <div
+                className="h-full flex items-center justify-center text-sm text-slate-400"
+                data-testid="chat-booting"
+              >
+                Restoring your conversations…
+              </div>
+            )}
+            {booted && messages.length === 0 && (
+              <div className="h-full flex flex-col items-center justify-center text-center max-w-md mx-auto">
+                <div className="w-14 h-14 rounded-2xl bg-violet-600/10 border border-violet-500/30 flex items-center justify-center mb-4 glow-violet">
+                  <Sparkles size={22} className="text-violet-300" />
+                </div>
+                <h3 className="font-sora text-lg font-semibold">
+                  Ask DecisionLens AI anything.
+                </h3>
+                <p className="text-slate-400 text-sm mt-1 mb-6">
+                  Frame decisions, run pre-mortems, get critique. Try a starter ↓
+                </p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 w-full">
+                  {SUGGESTIONS.map((s, i) => (
+                    <button
+                      key={i}
+                      onClick={() => send(s)}
+                      className="card p-3 text-left text-sm text-slate-300 hover:border-violet-500/30 transition-colors"
+                      data-testid={`chat-suggestion-${i}`}
+                    >
+                      {s}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            {messages.map((m, i) => (
+              <div
+                key={m.key || i}
+                className={`flex gap-3 ${m.role === "user" ? "justify-end" : "justify-start"}`}
+                data-testid={`chat-msg-${i}`}
+              >
+                {(m.role === "assistant" || m.role === "error" || m.role === "limit") && (
+                  <div
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                      m.role === "error"
+                        ? "bg-red-500/15 border border-red-500/30"
+                        : m.role === "limit"
+                          ? "bg-amber-500/15 border border-amber-500/30"
+                          : "bg-violet-600/15 border border-violet-500/30"
+                    }`}
+                  >
+                    {m.role === "error" ? (
+                      <AlertTriangle size={14} className="text-red-300" />
+                    ) : m.role === "limit" ? (
+                      <AlertTriangle size={14} className="text-amber-300" />
+                    ) : (
+                      <Bot size={14} className="text-violet-300" />
+                    )}
+                  </div>
+                )}
+                <div
+                  className={`max-w-[85%] sm:max-w-[75%] rounded-xl px-4 py-3 text-sm leading-relaxed ${
+                    m.role === "user"
+                      ? "bg-violet-600 text-white"
+                      : m.role === "error"
+                        ? "bg-red-500/10 border border-red-500/30 text-red-200"
+                        : m.role === "limit"
+                          ? "bg-amber-500/10 border border-amber-500/30 text-amber-100"
+                          : "bg-slate-800/70 border border-white/5 text-slate-200"
+                  }`}
+                >
+                  {m.role === "assistant" ? (
+                    <Markdown>{m.content}</Markdown>
                   ) : (
-                    <Bot size={14} className="text-violet-300" />
+                    <span className="whitespace-pre-wrap break-words">
+                      {m.content}
+                      {m.role === "limit" && m.limit?.upgrade_tier && (
+                        <button
+                          onClick={() => navigate("/pricing")}
+                          className="mt-2 block text-xs font-semibold underline underline-offset-2 hover:text-amber-200"
+                        >
+                          See upgrade options
+                        </button>
+                      )}
+                      {m.role === "error" && m.canRetry && !m.history && (
+                        <button
+                          onClick={() => retry(m)}
+                          disabled={loading}
+                          className="mt-2 flex items-center gap-1.5 text-xs font-semibold underline underline-offset-2 hover:text-red-100 disabled:opacity-50"
+                          data-testid="chat-retry"
+                        >
+                          <RotateCcw size={12} /> Retry this message
+                        </button>
+                      )}
+                    </span>
                   )}
                 </div>
-              )}
-              <div
-                className={`max-w-[85%] sm:max-w-[75%] rounded-xl px-4 py-3 text-sm leading-relaxed ${
-                  m.role === "user"
-                    ? "bg-violet-600 text-white"
-                    : m.role === "error"
-                      ? "bg-red-500/10 border border-red-500/30 text-red-200"
-                      : m.role === "limit"
-                        ? "bg-amber-500/10 border border-amber-500/30 text-amber-100"
-                        : "bg-slate-800/70 border border-white/5 text-slate-200"
-                }`}
-              >
-                {m.role === "assistant" ? (
-                  <Markdown>{m.content}</Markdown>
-                ) : (
-                  <span className="whitespace-pre-wrap break-words">
-                    {m.content}
-                    {m.role === "limit" && m.limit?.upgrade_tier && (
-                      <button
-                        onClick={() => navigate("/pricing")}
-                        className="mt-2 block text-xs font-semibold underline underline-offset-2 hover:text-amber-200"
-                      >
-                        See upgrade options
-                      </button>
-                    )}
-                    {m.role === "error" && m.canRetry && (
-                      <button
-                        onClick={() => retry(m)}
-                        disabled={loading}
-                        className="mt-2 flex items-center gap-1.5 text-xs font-semibold underline underline-offset-2 hover:text-red-100 disabled:opacity-50"
-                        data-testid="chat-retry"
-                      >
-                        <RotateCcw size={12} /> Retry this message
-                      </button>
-                    )}
-                  </span>
+                {m.role === "user" && (
+                  <div className="w-8 h-8 rounded-lg bg-blue-600/15 border border-blue-500/30 flex items-center justify-center shrink-0">
+                    <User size={14} className="text-blue-300" />
+                  </div>
                 )}
               </div>
-              {m.role === "user" && (
-                <div className="w-8 h-8 rounded-lg bg-blue-600/15 border border-blue-500/30 flex items-center justify-center shrink-0">
-                  <User size={14} className="text-blue-300" />
+            ))}
+            {loading && (
+              <div className="flex gap-3" data-testid="chat-loading">
+                <div className="w-8 h-8 rounded-lg bg-violet-600/15 border border-violet-500/30 flex items-center justify-center shrink-0">
+                  <Bot size={14} className="text-violet-300" />
                 </div>
-              )}
-            </div>
-          ))}
-          {loading && (
-            <div className="flex gap-3" data-testid="chat-loading">
-              <div className="w-8 h-8 rounded-lg bg-violet-600/15 border border-violet-500/30 flex items-center justify-center shrink-0">
-                <Bot size={14} className="text-violet-300" />
+                <div className="bg-slate-800/70 border border-white/5 rounded-xl px-4 py-3 text-sm text-slate-400">
+                  <span className="inline-flex gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse [animation-delay:200ms]" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse [animation-delay:400ms]" />
+                  </span>
+                </div>
               </div>
-              <div className="bg-slate-800/70 border border-white/5 rounded-xl px-4 py-3 text-sm text-slate-400">
-                <span className="inline-flex gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse" />
-                  <span className="w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse [animation-delay:200ms]" />
-                  <span className="w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse [animation-delay:400ms]" />
-                </span>
-              </div>
-            </div>
-          )}
-        </div>
+            )}
+          </div>
 
-        <form
-          onSubmit={onSubmit}
-          className="border-t border-white/5 p-4 flex gap-2 bg-slate-900/40"
-          data-testid="chat-form"
-        >
-          <input
-            data-testid="chat-input"
-            className="input flex-1"
-            placeholder="Ask DecisionLens AI…"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            disabled={loading}
-          />
-          <button
-            type="submit"
-            disabled={loading || !input.trim()}
-            className="btn btn-primary disabled:opacity-60"
-            data-testid="chat-send"
+          <form
+            onSubmit={onSubmit}
+            className="border-t border-white/5 p-4 flex gap-2 bg-slate-900/40"
+            data-testid="chat-form"
           >
-            <Send size={14} /> Send
-          </button>
-        </form>
+            <input
+              data-testid="chat-input"
+              className="input flex-1"
+              placeholder="Ask DecisionLens AI…"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              disabled={busy || !booted}
+            />
+            <button
+              type="submit"
+              disabled={busy || !booted || !input.trim()}
+              className="btn btn-primary disabled:opacity-60"
+              data-testid="chat-send"
+            >
+              <Send size={14} /> Send
+            </button>
+          </form>
+        </div>
       </div>
     </div>
   );

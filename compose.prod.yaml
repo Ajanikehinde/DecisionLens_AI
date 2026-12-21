@@ -1,0 +1,41 @@
+﻿name: decisionlens-production
+
+services:
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env.production
+    environment:
+      ENVIRONMENT: production
+      UPLOAD_DIR: /var/lib/decisionlens/uploads
+    volumes:
+      - decisionlens_uploads:/var/lib/decisionlens/uploads
+    expose:
+      - "8000"
+    networks:
+      - decisionlens_network
+
+  frontend:
+    build:
+      context: .
+      dockerfile: backend/frontend.prod.Dockerfile
+      args:
+        REACT_APP_BACKEND_URL: ""
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - decisionlens_network
+
+volumes:
+  decisionlens_uploads:
+
+networks:
+  decisionlens_network:
+    driver: bridge

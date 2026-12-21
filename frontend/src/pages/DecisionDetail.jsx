@@ -15,6 +15,7 @@ import {
   RefreshCw,
 } from "lucide-react";
 import api, { formatApiError, limitInfo } from "@/lib/api";
+import { newRequestId } from "@/lib/chatRecovery";
 import Markdown from "@/components/Markdown";
 
 const CATS = [
@@ -58,31 +59,281 @@ const LIST_BLOCKS = [
   ["next_steps", "Next steps", "text-violet-300", "border-violet-500/30 bg-violet-500/5"],
 ];
 
-function AnalysisPanel({ analysis, error, onRetry }) {
-  if (error) {
-    return (
-      <div
-        role="alert"
-        data-testid="analysis-error"
-        className="mt-4 card p-4 border border-rose-500/30 bg-rose-500/5"
-      >
-        <p className="text-sm text-rose-200 flex items-center gap-2">
-          <AlertTriangle size={14} /> {error}
-        </p>
-        <button onClick={onRetry} className="btn btn-secondary mt-3" data-testid="analysis-retry">
-          Try again
-        </button>
-      </div>
-    );
-  }
+const OMITTED_REASON = {
+  empty: "no readable text could be extracted",
+  no_extractable_text: "no readable text could be extracted",
+  unavailable: "text extraction is unavailable",
+  encrypted: "the file is encrypted",
+  failed: "the file could not be read",
+  document_limit: "excluded by the document limit",
+  context_limit: "excluded by the context-size limit",
+};
 
-  if (!analysis) return null;
+function CitationRef({ citation }) {
+  const [open, setOpen] = useState(false);
+  const filename =
+    citation.filename && citation.filename.length > 28
+      ? `${citation.filename.slice(0, 26)}…`
+      : citation.filename || "document";
+  return (
+    <span className="inline-block">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="inline-flex items-center gap-1 rounded border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 font-mono text-[10px] text-violet-200 hover:bg-violet-500/20"
+        data-testid={`citation-${citation.excerpt_id}`}
+      >
+        <FileText size={10} /> {citation.excerpt_id} · {filename}
+      </button>
+      {open && (
+        <span
+          className="mt-1 block rounded-lg border border-white/10 bg-black/25 px-3 py-2 text-[12px] leading-relaxed text-slate-300"
+          data-testid={`excerpt-${citation.excerpt_id}`}
+        >
+          <span className="mb-1 block font-mono text-[10px] text-slate-500">
+            {citation.filename} · {citation.document_id}
+          </span>
+          <span className="block whitespace-pre-wrap break-words">{citation.text}</span>
+        </span>
+      )}
+    </span>
+  );
+}
+
+function EvidenceStatus({ analysis, stale, onRetry }) {
+  const evidence = analysis.evidence;
+  const omitted = evidence?.omitted_documents || [];
+  const invalid = analysis.citation_validation?.invalid || 0;
+  const documentCount = evidence?.documents?.length || 0;
+
+  return (
+    <div className="space-y-2 mb-4">
+      {stale && (
+        <div
+          className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5 text-sm text-amber-100"
+          data-testid="analysis-stale"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle size={14} className="mt-0.5 shrink-0 text-amber-300" />
+            <div className="flex-1">
+              <p>
+                Supporting documents have changed since this analysis. It may not reflect the
+                current files.
+              </p>
+              <button
+                type="button"
+                onClick={onRetry}
+                className="mt-2 text-xs font-semibold underline underline-offset-2 hover:text-amber-200"
+                data-testid="analysis-stale-reanalyse"
+              >
+                Re-analyse with the current documents
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {!evidence ? (
+        <p className="text-xs text-slate-400" data-testid="analysis-grounding-legacy">
+          This analysis predates document grounding, so it is based on decision metadata only.
+        </p>
+      ) : evidence.mode === "documents" ? (
+        <div
+          className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-100"
+          data-testid="analysis-grounding"
+        >
+          <span className="font-semibold">Evidence-grounded</span>
+          <span className="text-emerald-200/80"> · {evidence.note}</span>
+        </div>
+      ) : (
+        <div
+          className="rounded-lg border border-slate-500/30 bg-slate-500/5 px-3 py-2 text-xs text-slate-300"
+          data-testid="analysis-metadata-only"
+        >
+          <span className="font-semibold">Decision metadata only.</span>{" "}
+          {evidence.note || "No supporting documents were included in the AI request."}
+        </div>
+      )}
+
+      {analysis.insufficient_evidence && (
+        <div
+          className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-100"
+          data-testid="analysis-insufficient"
+        >
+          The available evidence was judged insufficient for a confident recommendation.
+        </div>
+      )}
+
+      {omitted.length > 0 && (
+        <div
+          className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-100"
+          data-testid="analysis-omitted"
+        >
+          <p className="font-semibold">
+            {omitted.length} document{omitted.length === 1 ? " was" : "s were"} not included
+            in the AI request:
+          </p>
+          <ul className="mt-1 space-y-0.5">
+            {omitted.map((d) => (
+              <li key={d.attachment_id || d.filename}>
+                {d.filename}: {OMITTED_REASON[d.reason] || d.reason}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {invalid > 0 && (
+        <div
+          className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-100"
+          data-testid="analysis-invalid-citations"
+        >
+          {invalid} citation identifier{invalid === 1 ? "" : "s"} returned by the model did
+          not match the supplied evidence and {invalid === 1 ? "was" : "were"} removed.
+        </div>
+      )}
+      {documentCount > 0 && (
+        <p className="text-[11px] text-slate-500" data-testid="analysis-citation-note">
+          Citation ids are checked against the supplied excerpts only; they do not prove a
+          claim is logically supported.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function Findings({ analysis }) {
+  const findings = Array.isArray(analysis.evidence_supported_findings)
+    ? analysis.evidence_supported_findings
+    : [];
+  if (findings.length === 0) return null;
+  return (
+    <div
+      className="mb-4 p-3 rounded-lg border border-emerald-500/30 bg-emerald-500/5"
+      data-testid="analysis-findings"
+    >
+      <div className="font-sora text-sm font-semibold text-emerald-200 mb-2">
+        Evidence-supported findings
+      </div>
+      <ul className="space-y-2.5">
+        {findings.map((finding, i) => (
+          <li key={i} data-testid={`analysis-finding-${i}`}>
+            <div className="flex flex-wrap items-start gap-2">
+              <span className="text-[13px] text-slate-200 flex-1 min-w-[12rem]">
+                {finding.claim}
+              </span>
+              <span
+                className={`pill text-[10px] ${
+                  finding.support === "cited"
+                    ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                    : "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                }`}
+                data-testid={
+                  finding.support === "cited"
+                    ? `analysis-finding-cited-${i}`
+                    : `analysis-finding-unsupported-${i}`
+                }
+              >
+                {finding.support === "cited" ? "cited" : "needs verification"}
+              </span>
+            </div>
+            {Array.isArray(finding.citations) && finding.citations.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {finding.citations.map((citation) => (
+                  <CitationRef key={citation.excerpt_id} citation={citation} />
+                ))}
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function Conflicts({ analysis }) {
+  const conflicts = Array.isArray(analysis.conflicting_evidence)
+    ? analysis.conflicting_evidence
+    : [];
+  if (conflicts.length === 0) return null;
+  return (
+    <div
+      className="mb-4 p-3 rounded-lg border border-rose-500/30 bg-rose-500/5"
+      data-testid="analysis-conflicts"
+    >
+      <div className="font-sora text-sm font-semibold text-rose-200 mb-2">
+        Conflicting evidence
+      </div>
+      <ul className="space-y-2">
+        {conflicts.map((conflict, i) => (
+          <li key={i} data-testid={`analysis-conflict-${i}`}>
+            {conflict.topic && (
+              <div className="text-[13px] font-semibold text-slate-200">{conflict.topic}</div>
+            )}
+            {conflict.description && (
+              <div className="text-[13px] text-slate-300">{conflict.description}</div>
+            )}
+            {Array.isArray(conflict.citations) && conflict.citations.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {conflict.citations.map((citation) => (
+                  <CitationRef key={citation.excerpt_id} citation={citation} />
+                ))}
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function TextList({ title, items, testId, tone }) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  return (
+    <div
+      className={`mb-4 p-3 rounded-lg border ${tone.box}`}
+      data-testid={testId}
+    >
+      <div className={`font-sora text-sm font-semibold ${tone.text} mb-1.5`}>{title}</div>
+      <ul className="space-y-1 text-[13px] text-slate-300 list-disc pl-4 marker:text-slate-500">
+        {items.map((item, i) => (
+          <li key={i}>{item}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function AnalysisPanel({ analysis, error, stale, onRetry }) {
+  const errorBlock = error ? (
+    <div
+      role="alert"
+      data-testid="analysis-error"
+      className="mb-4 card p-4 border border-rose-500/30 bg-rose-500/5"
+    >
+      <p className="text-sm text-rose-200 flex items-center gap-2">
+        <AlertTriangle size={14} /> {error}
+      </p>
+      <button onClick={onRetry} className="btn btn-secondary mt-3" data-testid="analysis-retry">
+        Try again
+      </button>
+    </div>
+  ) : null;
+
+  // A failed re-analysis must not blank out the last good result. The error is shown above
+  // whatever is still saved, so the user can keep reading it and retry deliberately.
+  if (!analysis) return errorBlock;
 
   return (
     <section className="mt-5 pt-4 border-t border-white/5" data-testid="analysis-panel">
       <div className="label-eyebrow mb-3 flex items-center gap-2">
         <Sparkles size={13} /> AI Analysis
       </div>
+
+      {errorBlock}
+
+      <EvidenceStatus analysis={analysis} stale={stale} onRetry={onRetry} />
 
       {analysis.executive_summary && (
         <div className="mb-4">
@@ -100,6 +351,24 @@ function AnalysisPanel({ analysis, error, onRetry }) {
           <Markdown className="text-slate-200">{analysis.recommendation}</Markdown>
         </div>
       )}
+
+      <Findings analysis={analysis} />
+
+      <Conflicts analysis={analysis} />
+
+      <TextList
+        title="Assumptions requiring verification"
+        items={analysis.assumptions}
+        testId="analysis-assumptions"
+        tone={{ box: "border-amber-500/25 bg-amber-500/5", text: "text-amber-200" }}
+      />
+
+      <TextList
+        title="Missing information"
+        items={analysis.missing_information}
+        testId="analysis-missing"
+        tone={{ box: "border-slate-500/30 bg-slate-500/5", text: "text-slate-300" }}
+      />
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         {LIST_BLOCKS.map(([key, label, textCls, boxCls]) => {
@@ -133,12 +402,17 @@ export default function DecisionDetail() {
   const [loadError, setLoadError] = useState("");
   const [analysing, setAnalysing] = useState(false);
   const [analysisErr, setAnalysisErr] = useState(null);
+  // One idempotency key per logical analysis attempt. Kept across retryable failures so a
+  // second click resumes the same server-side run instead of spending another provider call
+  // or quota unit; cleared on success and on definitive refusals.
+  const analysisRequestRef = useRef(null);
 
   const [comments, setComments] = useState([]);
   const [activity, setActivity] = useState([]);
   const [attachments, setAttachments] = useState([]);
   const [newComment, setNewComment] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [uploadNotice, setUploadNotice] = useState("");
   const fileRef = useRef(null);
 
   const load = useCallback(async () => {
@@ -170,11 +444,19 @@ export default function DecisionDetail() {
     setSaving(true);
     setErr("");
     try {
-      const payload = { ...form, confidence: Number(form.confidence) };
-      delete payload.id;
-      delete payload.user_id;
-      delete payload.created_at;
-      delete payload.updated_at;
+      // Send only editable fields. The form was seeded from the full decision (which
+      // includes derived/read-only keys such as ai_analysis), and the API rejects unknown
+      // fields now, so an unfiltered spread would be a 422.
+      const payload = {
+        title: form.title,
+        description: form.description,
+        category: form.category,
+        risk: form.risk,
+        status: form.status,
+        confidence: Number(form.confidence),
+        stakeholders: form.stakeholders,
+        deadline: form.deadline || null,
+      };
       const r = await api.patch(`/decisions/${id}`, payload);
       setDecision(r.data);
       setEditing(false);
@@ -205,12 +487,14 @@ export default function DecisionDetail() {
     setUploading(true);
     setErr("");
     setUploadLimit(null);
+    setUploadNotice("");
     try {
       const fd = new FormData();
       fd.append("file", file);
-      await api.post(`/decisions/${id}/attachments`, fd, {
+      const r = await api.post(`/decisions/${id}/attachments`, fd, {
         headers: { "Content-Type": "multipart/form-data" },
       });
+      if (r.data?.warning) setUploadNotice(r.data.warning);
       load();
     } catch (e) {
       setUploadLimit(limitInfo(e));
@@ -231,11 +515,37 @@ export default function DecisionDetail() {
     if (analysing) return;
     setAnalysing(true);
     setAnalysisErr(null);
+    if (!analysisRequestRef.current) analysisRequestRef.current = newRequestId();
+    const requestId = analysisRequestRef.current;
     try {
-      const r = await api.post(`/decisions/${id}/analyse`, {});
-      setDecision((d) => ({ ...d, ai_analysis: r.data.ai_analysis }));
+      const r = await api.post(`/decisions/${id}/analyse`, { request_id: requestId });
+      analysisRequestRef.current = null;
+      setDecision((d) => ({
+        ...d,
+        ai_analysis: r.data.ai_analysis,
+        ai_analysis_at: r.data.ai_analysis_at,
+        ai_analysis_stale: false,
+        ai_analysis_status: "completed",
+      }));
     } catch (e) {
-      setAnalysisErr(formatApiError(e.response?.data?.detail));
+      const status = e.response?.status;
+      const code = e.response?.data?.detail?.code;
+      if (status === 409 && code === "analysis_in_flight") {
+        // The same logical request is still running (possibly in another tab). Keep the id:
+        // clearing it would turn the next click into a second accepted request.
+        setAnalysisErr(
+          "An analysis is already running for this decision. Please wait a moment and try again."
+        );
+      } else if (!status || status >= 500) {
+        // Provider outage or network failure: retry the same logical operation. The server
+        // decides whether to resume the stored run or report it as exhausted.
+        setAnalysisErr(formatApiError(e.response?.data?.detail));
+      } else {
+        // 4xx other than in-flight is definitive (quota, invalid id, exhausted retries,
+        // conflict). The next click is a new logical request.
+        analysisRequestRef.current = null;
+        setAnalysisErr(formatApiError(e.response?.data?.detail));
+      }
     } finally {
       setAnalysing(false);
     }
@@ -337,6 +647,7 @@ export default function DecisionDetail() {
             <AnalysisPanel
               analysis={decision.ai_analysis}
               error={analysisErr}
+              stale={decision.ai_analysis_stale}
               onRetry={runAnalysis}
             />
 
@@ -561,6 +872,14 @@ export default function DecisionDetail() {
               )}
             </div>
           )}
+          {uploadNotice && (
+            <div
+              data-testid="dd-upload-notice"
+              className="mb-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-100"
+            >
+              {uploadNotice}
+            </div>
+          )}
           {attachments.length === 0 && (
             <div className="text-sm text-slate-500 py-6 text-center" data-testid="no-attachments">
               No documents yet. Upload PDF, DOCX, TXT, or MD (max 10 MB).
@@ -581,6 +900,9 @@ export default function DecisionDetail() {
                     <div className="text-sm text-slate-200 truncate">{a.filename}</div>
                     <div className="text-[11px] font-mono text-slate-500">
                       {a.ext.replace(".", "").toUpperCase()} · {fmtBytes(a.size)}
+                      {a.extraction_status === "empty" && (
+                        <span className="text-amber-300/80"> · no extractable text</span>
+                      )}
                     </div>
                   </div>
                 </div>

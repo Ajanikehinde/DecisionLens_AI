@@ -1,0 +1,44 @@
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credential*
+*secret*
+
+# Python environments and generated files
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime data, local databases and uploads
+uploads/
+uploads_test/
+*.sqlite
+*.sqlite3
+*.db
+test_database/
+test_databases/
+
+# Archives, backups and temporary data
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.bak
+*.backup
+*.tmp
+tmp/
+temp/
+
+# Source control and editor metadata
+.git/
+.github/
+.idea/
+.vscode/

@@ -12,7 +12,6 @@ import {
   Tooltip,
   ResponsiveContainer,
   CartesianGrid,
-  Legend,
 } from "recharts";
 import {
   TrendingUp,
@@ -24,8 +23,8 @@ import {
   Users,
   Target,
   Activity,
-  CheckCircle2,
-  Circle,
+  Minus,
+  Sparkles,
 } from "lucide-react";
 import api, { formatApiError } from "@/lib/api";
 import { Link, useNavigate } from "react-router-dom";
@@ -62,42 +61,73 @@ const ICONS = {
   lightbulb: Lightbulb,
 };
 
-function KpiCard({ label, value, suffix, delta, tone = "up", testid }) {
-  const ToneIcon = tone === "up" ? TrendingUp : TrendingDown;
+function formatDelta(delta) {
+  if (typeof delta !== "number") return null;
+  const rounded = Number.isInteger(delta) ? delta : delta.toFixed(1);
+  return `${delta > 0 ? "+" : ""}${rounded}%`;
+}
+
+/**
+ * KPI card with an explicit provenance line.
+ *
+ * A delta is shown only when the backend says the two periods are comparable. When they
+ * are not, the card renders an em dash and the reason, instead of a green up-arrow that
+ * would imply growth the data does not support.
+ */
+function KpiCard({ label, value, suffix, delta, comparable, hint, definition, testid }) {
+  const hasValue = typeof value === "number";
+  const showDelta = comparable === true && typeof delta === "number";
+  const tone = !showDelta
+    ? "text-slate-500"
+    : delta > 0
+    ? "text-emerald-400"
+    : delta < 0
+    ? "text-rose-400"
+    : "text-slate-400";
+  const ToneIcon = !showDelta ? Minus : delta >= 0 ? TrendingUp : TrendingDown;
+
   return (
-    <div className="card p-5" data-testid={testid}>
-      <div className="flex items-start justify-between">
+    <div className="card p-5" data-testid={testid} title={definition}>
+      <div className="flex items-start justify-between gap-2">
         <div className="label-eyebrow">{label}</div>
         <div
-          className={`flex items-center gap-1 text-[11px] font-mono ${
-            tone === "up" ? "text-emerald-400" : "text-rose-400"
-          }`}
+          className={`flex items-center gap-1 text-[11px] font-mono ${tone}`}
+          data-testid={`${testid}-delta`}
+          aria-label={
+            showDelta
+              ? `Change versus the previous period: ${formatDelta(delta)}`
+              : "No comparable previous period"
+          }
         >
-          <ToneIcon size={12} />
-          {delta}%
+          <ToneIcon size={12} aria-hidden="true" />
+          {showDelta ? formatDelta(delta) : "—"}
         </div>
       </div>
       <div className="metric-num text-4xl mt-2">
-        {value}
-        {suffix && <span className="text-xl text-slate-500 ml-0.5">{suffix}</span>}
+        {hasValue ? value : "—"}
+        {suffix && hasValue && <span className="text-xl text-slate-500 ml-0.5">{suffix}</span>}
       </div>
-      <div className="mt-3 h-1 rounded-full overflow-hidden bg-white/5">
-        <div
-          className="h-full bg-gradient-to-r from-violet-500 to-blue-500"
-          style={{ width: `${Math.min(100, Math.abs(delta) * 6)}%` }}
-        />
-      </div>
+      <p className="mt-2 text-[11px] leading-snug text-slate-500">{hint}</p>
     </div>
   );
 }
 
-function HealthRing({ score }) {
+function HealthRing({ percent }) {
   const radius = 56;
   const circ = 2 * Math.PI * radius;
-  const pct = Math.max(0, Math.min(100, score));
+  const has = typeof percent === "number";
+  const pct = has ? Math.max(0, Math.min(100, percent)) : 0;
   const dash = (pct / 100) * circ;
   return (
-    <div className="relative w-[140px] h-[140px] flex items-center justify-center">
+    <div
+      className="relative w-[140px] h-[140px] flex items-center justify-center"
+      role="img"
+      aria-label={
+        has
+          ? `${percent}% of decisions have an AI analysis`
+          : "No decisions yet, so coverage cannot be calculated"
+      }
+    >
       <svg width="140" height="140" className="-rotate-90">
         <defs>
           <linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
@@ -120,10 +150,10 @@ function HealthRing({ score }) {
       </svg>
       <div className="absolute inset-0 flex flex-col items-center justify-center">
         <div className="metric-num text-4xl leading-none" data-testid="health-score">
-          {score}
+          {has ? percent : "—"}
         </div>
         <div className="font-mono text-[10px] tracking-widest uppercase text-slate-500 mt-1">
-          / 100
+          {has ? "% analysed" : "no data"}
         </div>
       </div>
     </div>
@@ -148,6 +178,43 @@ function StatusPill({ status }) {
 function openRow(e, id, navigate) {
   if (e.target.closest("a, button")) return;
   navigate(`/decisions/${id}`);
+}
+
+const KPI_DEFINITION = {
+  total: "Every saved decision, all statuses.",
+  active: "Decisions whose status is Active. Draft, In review and Complete are excluded.",
+  completed: "Decisions whose status is Complete.",
+  review: "Decisions whose status is In review.",
+  confidence:
+    "Arithmetic mean of the confidence values you entered (0–100). This is a user assessment, not an AI probability.",
+};
+
+const TREND_CAPTION = {
+  daily: "Last 30 days including today · UTC (today is partial)",
+  weekly: "Last 12 weeks, Monday start · UTC (current week is partial)",
+  monthly: "Last 12 months · UTC (current month to date)",
+};
+
+function DashboardEmpty() {
+  return (
+    <div className="card p-10 text-center" data-testid="dashboard-empty">
+      <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-violet-500/10 text-violet-300">
+        <Sparkles size={22} aria-hidden="true" />
+      </div>
+      <h2 className="font-sora text-xl font-semibold">No decisions yet</h2>
+      <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-slate-400">
+        Your dashboard only reports decisions you save. Create one to see real counts,
+        confidence and trends — nothing on this page is simulated.
+      </p>
+      <Link
+        to="/decisions/new"
+        className="btn btn-primary mt-5 inline-flex"
+        data-testid="dashboard-empty-cta"
+      >
+        Create your first decision
+      </Link>
+    </div>
+  );
 }
 
 export default function Dashboard() {
@@ -184,8 +251,8 @@ export default function Dashboard() {
     return (
       <div className="space-y-6" data-testid="dashboard-loading">
         <div className="skeleton h-7 w-64" />
-        <div className="grid grid-cols-4 gap-4">
-          {[1, 2, 3, 4].map((i) => (
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
+          {[1, 2, 3, 4, 5].map((i) => (
             <div key={i} className="skeleton h-28" />
           ))}
         </div>
@@ -214,6 +281,10 @@ export default function Dashboard() {
   }
 
   const k = data.kpis;
+  const health = data.health || {};
+  const comparison = data.comparison;
+  const isEmpty = (k.total?.value || 0) === 0;
+  const trendCaption = data.trends_meta?.[trendMode]?.note || TREND_CAPTION[trendMode];
 
   return (
     <div className="space-y-6" data-testid="dashboard-page">
@@ -229,58 +300,111 @@ export default function Dashboard() {
       </div>
 
       {/* KPI Row */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-        <KpiCard label="Total Decisions" value={k.total.value} delta={k.total.delta} testid="kpi-total" />
-        <KpiCard label="Active" value={k.active.value} delta={k.active.delta} testid="kpi-active" />
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
+        <KpiCard
+          label="Total Decisions"
+          value={k.total.value}
+          delta={k.total.delta}
+          comparable={k.total.comparable}
+          hint={
+            k.total.comparable
+              ? "New in the last 30 days vs the 30 before"
+              : "No prior-period decisions to compare"
+          }
+          definition={KPI_DEFINITION.total}
+          testid="kpi-total"
+        />
+        <KpiCard
+          label="Active"
+          value={k.active.value}
+          delta={k.active.delta}
+          comparable={k.active.comparable}
+          hint="Current snapshot · status = active"
+          definition={KPI_DEFINITION.active}
+          testid="kpi-active"
+        />
         <KpiCard
           label="Completed"
           value={k.completed.value}
           delta={k.completed.delta}
+          comparable={k.completed.comparable}
+          hint="Current snapshot · status = complete"
+          definition={KPI_DEFINITION.completed}
           testid="kpi-completed"
+        />
+        <KpiCard
+          label="In Review"
+          value={k.review.value}
+          delta={k.review.delta}
+          comparable={k.review.comparable}
+          hint="Current snapshot · status = review"
+          definition={KPI_DEFINITION.review}
+          testid="kpi-review"
         />
         <KpiCard
           label="Avg Confidence"
           value={k.confidence.value}
           suffix="%"
           delta={k.confidence.delta}
+          comparable={k.confidence.comparable}
+          hint={
+            typeof k.confidence.value !== "number"
+              ? "No confidence values recorded"
+              : k.confidence.comparable
+              ? "User-entered mean · vs prior 30 days"
+              : "User-entered mean, not an AI probability"
+          }
+          definition={KPI_DEFINITION.confidence}
           testid="kpi-confidence"
         />
       </div>
 
+      {comparison && (
+        <p className="text-[11px] text-slate-500 -mt-2" data-testid="comparison-period">
+          Comparisons use complete UTC days: {comparison.current.start} →{" "}
+          {comparison.current.end} vs {comparison.previous.start} →{" "}
+          {comparison.previous.end}. An em dash means the comparison is not available.
+        </p>
+      )}
+
+      {isEmpty ? (
+        <DashboardEmpty />
+      ) : (
+        <div className="space-y-6">
       {/* Signature + Trends */}
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
         {/* Decision Health Score */}
         <div className="signature-card p-6 lg:col-span-1" data-testid="health-card">
           <div className="flex items-center justify-between mb-3">
             <div>
-              <div className="label-eyebrow">Signature Metric</div>
-              <div className="font-sora text-lg font-semibold mt-0.5">Decision Health</div>
+              <div className="label-eyebrow">Observed indicators</div>
+              <div className="font-sora text-lg font-semibold mt-0.5">
+                {health.label || "Decision hygiene"}
+              </div>
             </div>
             <div className="text-[10px] font-mono uppercase tracking-widest text-violet-300/80">
-              Live
+              Observed
             </div>
           </div>
           <div className="flex flex-col items-center">
-            <HealthRing score={data.health.score} />
-            <div className="grid grid-cols-1 gap-2 w-full mt-5">
-              {data.health.factors.map((f) => (
-                <div
-                  key={f.label}
-                  className="flex items-center justify-between text-xs"
-                  data-testid={`health-factor-${f.label.toLowerCase().replace(/ /g, "-")}`}
-                >
-                  <div className="flex items-center gap-2 text-slate-300">
-                    {f.ok ? (
-                      <CheckCircle2 size={13} className="text-emerald-400" />
-                    ) : (
-                      <Circle size={13} className="text-orange-400" />
-                    )}
-                    {f.label}
+            <HealthRing percent={health.coverage} />
+            <div className="mt-3 w-full space-y-2.5">
+              {(health.components || []).map((c) => (
+                <div key={c.key} className="text-xs" data-testid={`health-component-${c.key}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-300">{c.label}</span>
+                    <span className="font-mono text-slate-400">{c.display}</span>
                   </div>
-                  <div className="font-mono text-slate-400">{f.score}</div>
+                  <div className="text-[10px] leading-snug text-slate-500">{c.detail}</div>
                 </div>
               ))}
             </div>
+            <p
+              className="mt-3 text-[10px] leading-relaxed text-slate-500"
+              data-testid="health-note"
+            >
+              {health.note}
+            </p>
           </div>
         </div>
 
@@ -298,6 +422,7 @@ export default function Dashboard() {
                   onClick={() => setTrendMode(m)}
                   className={`tab ${trendMode === m ? "active" : ""}`}
                   data-testid={`trend-tab-${m}`}
+                  aria-pressed={trendMode === m}
                 >
                   {m[0].toUpperCase() + m.slice(1)}
                 </button>
@@ -348,6 +473,9 @@ export default function Dashboard() {
               />
             </LineChart>
           </ResponsiveContainer>
+          <p className="mt-3 text-[11px] text-slate-500" data-testid="trends-caption">
+            {trendCaption}
+          </p>
         </div>
       </div>
 
@@ -357,7 +485,7 @@ export default function Dashboard() {
           <div className="label-eyebrow">Breakdown</div>
           <div className="font-sora text-lg font-semibold mt-0.5 mb-4">Decision Categories</div>
           <ResponsiveContainer width="100%" height={260}>
-            <BarChart data={data.categories.map((c) => ({ ...c, name: CATEGORY_LABEL[c.category] }))}>
+            <BarChart data={data.categories.map((c) => ({ ...c, name: c.label || CATEGORY_LABEL[c.category] || c.category }))}>
               <defs>
                 <linearGradient id="barGrad" x1="0" y1="0" x2="0" y2="1">
                   <stop offset="0%" stopColor="#fb923c" />
@@ -397,6 +525,9 @@ export default function Dashboard() {
               />
             </BarChart>
           </ResponsiveContainer>
+          <p className="mt-3 text-[11px] text-slate-500" data-testid="categories-caption">
+            Counts of all saved decisions, all time. Legacy categories still stored are shown.
+          </p>
         </div>
 
         <div className="card p-6" data-testid="risk-card">
@@ -415,7 +546,7 @@ export default function Dashboard() {
                   stroke="none"
                 >
                   {data.risk_distribution.map((r) => (
-                    <Cell key={r.risk} fill={RISK_COLORS[r.risk]} />
+                    <Cell key={r.risk} fill={RISK_COLORS[r.risk] || "#64748b"} />
                   ))}
                 </Pie>
                 <Tooltip
@@ -440,17 +571,20 @@ export default function Dashboard() {
                     <span
                       className="w-2.5 h-2.5 rounded-full"
                       style={{
-                        background: RISK_COLORS[r.risk],
-                        boxShadow: `0 0 10px ${RISK_COLORS[r.risk]}`,
+                        background: RISK_COLORS[r.risk] || "#64748b",
+                        boxShadow: `0 0 10px ${RISK_COLORS[r.risk] || "#64748b"}`,
                       }}
                     />
-                    <span className="text-slate-300">{RISK_LABEL[r.risk]}</span>
+                    <span className="text-slate-300">{RISK_LABEL[r.risk] || r.label || r.risk}</span>
                   </div>
                   <span className="font-mono text-slate-400">{r.count}</span>
                 </div>
               ))}
             </div>
           </div>
+          <p className="mt-3 text-[11px] text-slate-500" data-testid="risk-caption">
+            Counts of all saved decisions, all time. Risk is the level you assigned.
+          </p>
         </div>
       </div>
 
@@ -490,17 +624,27 @@ export default function Dashboard() {
                     <StatusPill status={d.status} />
                   </td>
                   <td className="py-3 text-right font-mono">
-                    <span
-                      className={
-                        d.confidence >= 85
-                          ? "text-emerald-400"
-                          : d.confidence >= 70
-                          ? "text-amber-400"
-                          : "text-rose-400"
+                    {(() => {
+                      // Malformed or missing confidence renders as an em dash: a stored
+                      // "—" is not the same statement as a low score.
+                      if (typeof d.confidence !== "number" || Number.isNaN(d.confidence)) {
+                        return <span className="text-slate-500">—</span>;
                       }
-                    >
-                      {d.confidence}%
-                    </span>
+                      return (
+                        <span
+                          className={
+                            d.confidence >= 85
+                              ? "text-emerald-400"
+                              : d.confidence >= 70
+                              ? "text-amber-400"
+                              : "text-rose-400"
+                          }
+                          title="Confidence you entered (0–100), not an AI probability"
+                        >
+                          {d.confidence}%
+                        </span>
+                      );
+                    })()}
                   </td>
                 </tr>
               ))}
@@ -509,8 +653,17 @@ export default function Dashboard() {
         </div>
 
         <div className="space-y-3" data-testid="recommendations-card">
-          <div className="label-eyebrow">AI Insights</div>
+          <div className="label-eyebrow">Rule-based signals</div>
           <div className="font-sora text-lg font-semibold mt-0.5">Recommendations</div>
+          <p className="text-[11px] leading-snug text-slate-500" data-testid="recs-disclaimer">
+            Generated by fixed rules over your records — not by the AI model, and not a
+            prediction of outcomes.
+          </p>
+          {recs.length === 0 && (
+            <div className="card p-4 text-xs text-slate-400" data-testid="recs-empty">
+              No signals right now. Add decisions, risks and deadlines to surface them.
+            </div>
+          )}
           {recs.map((r, i) => {
             const Icon = ICONS[r.icon] || Lightbulb;
             const tone =
@@ -547,6 +700,8 @@ export default function Dashboard() {
           })}
         </div>
       </div>
+        </div>
+      )}
     </div>
   );
 }

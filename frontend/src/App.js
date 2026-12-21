@@ -1,8 +1,9 @@
 import React from "react";
 import "@/App.css";
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
+import { BrowserRouter, Routes, Route } from "react-router-dom";
 import { AuthProvider } from "@/contexts/AuthContext";
 import ProtectedRoute from "@/components/ProtectedRoute";
+import PublicOnlyRoute from "@/components/PublicOnlyRoute";
 import Layout from "@/components/Layout";
 import Login from "@/pages/Login";
 import Register from "@/pages/Register";
@@ -16,6 +17,7 @@ import Settings from "@/pages/Settings";
 import About from "@/pages/About";
 import DecisionDetail from "@/pages/DecisionDetail";
 import Pricing from "@/pages/Pricing";
+import NotFound from "@/pages/NotFound";
 
 function App() {
   return (
@@ -23,8 +25,24 @@ function App() {
       <BrowserRouter>
         <AuthProvider>
           <Routes>
-            <Route path="/login" element={<Login />} />
-            <Route path="/register" element={<Register />} />
+            {/* A session restored from the shared cookie jar -- on refresh, or after a
+                sign-in in another tab -- must not be left looking at the sign-in form. */}
+            <Route
+              path="/login"
+              element={
+                <PublicOnlyRoute>
+                  <Login />
+                </PublicOnlyRoute>
+              }
+            />
+            <Route
+              path="/register"
+              element={
+                <PublicOnlyRoute>
+                  <Register />
+                </PublicOnlyRoute>
+              }
+            />
             <Route
               path="/"
               element={
@@ -43,8 +61,12 @@ function App() {
               <Route path="pricing" element={<Pricing />} />
               <Route path="settings" element={<Settings />} />
               <Route path="about" element={<About />} />
+              {/* Any unmatched path stays inside the layout and keeps its URL. It must not be
+                  a redirect: the previous `<Navigate to="/">` rewrote the address bar, so a
+                  deep link that failed to match was indistinguishable from "the app returned
+                  me to the dashboard", and the original path was lost from history. */}
+              <Route path="*" element={<NotFound />} />
             </Route>
-            <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </AuthProvider>
       </BrowserRouter>

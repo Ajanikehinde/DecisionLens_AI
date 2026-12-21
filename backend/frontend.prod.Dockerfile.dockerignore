@@ -1,0 +1,35 @@
+# The frontend Dockerfile builds from the repository root so its Dockerfile can remain in
+# the authorized backend deployment directory. Keep only source and lockfiles needed by npm.
+**/.env
+**/.env.*
+!frontend/.env.example
+**/*credential*
+**/*secret*
+**/*.pem
+**/*.key
+**/node_modules/
+**/build/
+**/coverage/
+**/.git/
+**/.github/
+**/.pytest_cache/
+**/__pycache__/
+**/venv/
+**/.venv/
+**/uploads/
+**/uploads_test/
+**/test_database/
+**/test_databases/
+**/*.sqlite
+**/*.sqlite3
+**/*.db
+**/*.zip
+**/*.tar
+**/*.tar.gz
+**/*.tgz
+**/*.gz
+**/*.bak
+**/*.backup
+**/*.tmp
+**/tmp/
+**/temp/

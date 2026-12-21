@@ -1,7 +1,16 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams, useNavigate } from "react-router-dom";
 import api, { formatApiError } from "@/lib/api";
-import { Check, Sparkles, Crown, Rocket, ArrowRight , AlertTriangle } from "lucide-react";
+import {
+  billingConfigMessage,
+  canManageBilling,
+  describeBilling,
+  isCheckoutAvailable,
+  isPlanChangeConflict,
+  isSafeBillingUrl,
+  notifyTierChanged,
+} from "@/lib/billing";
+import { Check, Sparkles, Crown, Rocket, ArrowRight, AlertTriangle, CreditCard } from "lucide-react";
 
 const TIER_ICONS = {
   starter: Rocket,
@@ -30,6 +39,17 @@ const TIER_THEME = {
   },
 };
 
+// Test-card instructions are only useful against the Stripe sandbox. Gated on an explicit
+// build flag so a production bundle never tells a real customer to type 4242.
+const SHOW_TEST_CARDS =
+  process.env.REACT_APP_SHOW_TEST_CARDS === "true" && process.env.NODE_ENV !== "production";
+
+// How many times we ask the server whether the webhook has landed yet. 10 x 2s is plenty for
+// a normal webhook; past that the copy says the payment is confirmed but activation is still
+// in progress, rather than claiming a tier the server has not granted.
+const MAX_POLLS = 10;
+const POLL_INTERVAL_MS = 2000;
+
 function PollingBanner({ status }) {
   return (
     <div
@@ -51,10 +71,21 @@ export default function Pricing() {
   const [loadError, setLoadError] = useState(null);
   const [me, setMe] = useState(null);
   const [loadingTier, setLoadingTier] = useState(null);
+  const [openingPortal, setOpeningPortal] = useState(false);
   const [polling, setPolling] = useState(null); // {status, kind:"pending|success|failed"}
   const [err, setErr] = useState("");
+  const [planChangeHint, setPlanChangeHint] = useState("");
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
+  const aliveRef = useRef(true);
+  const tiersRef = useRef([]);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     setLoadError(null);
@@ -64,11 +95,14 @@ export default function Pricing() {
         api.get("/billing/me"),
       ]);
       setTiers(t.data);
+      tiersRef.current = t.data;
       setMe(m.data);
+      return m.data;
     } catch (e) {
       // Without this, a failure left `tiers` empty and the page rendered as a blank
       // area with no message at all.
       setLoadError(`Could not load pricing: ${formatApiError(e.response?.data?.detail)}`);
+      return null;
     }
   }, []);
 
@@ -76,74 +110,163 @@ export default function Pricing() {
     refresh();
   }, [refresh]);
 
-  // Handle return from Stripe
+  const clearParam = useCallback(
+    (key) => {
+      const next = new URLSearchParams(params);
+      next.delete(key);
+      setParams(next, { replace: true });
+    },
+    [params, setParams]
+  );
+
+  // Handle the return from Stripe. The browser redirect is NOT evidence of payment: the
+  // server writes entitlement only from a verified webhook, so we poll the status endpoint
+  // until it reports that the entitlement actually landed, and never announce a tier we
+  // cannot see.
   useEffect(() => {
     const sessionId = params.get("session_id");
     const canceled = params.get("canceled");
     if (canceled) {
-      setPolling({ status: "Payment canceled. No charge made.", kind: "failed" });
-      params.delete("canceled");
-      setParams(params, { replace: true });
+      setPolling({ status: "Checkout canceled. No charge was made.", kind: "failed" });
+      clearParam("canceled");
       return;
     }
     if (!sessionId) return;
-    setPolling({ status: "Confirming payment with Stripe…", kind: "pending" });
+
     let attempts = 0;
-    const maxAttempts = 10;
+    let stopped = false;
+    let timer = null;
+    setPolling({ status: "Confirming payment with Stripe…", kind: "pending" });
+
+    const finish = () => {
+      stopped = true;
+    };
+    const schedule = () => {
+      timer = setTimeout(poll, POLL_INTERVAL_MS);
+    };
+
     const poll = async () => {
+      if (stopped || !aliveRef.current) return;
       attempts += 1;
+      let body = null;
       try {
         const r = await api.get(`/billing/status/${sessionId}`);
-        const ps = r.data.payment_status;
-        if (ps === "paid") {
-          setPolling({
-            status: `Payment confirmed — ${r.data.tier?.toUpperCase()} tier activated! 🎉`,
-            kind: "success",
-          });
-          refresh();
-          params.delete("session_id");
-          setParams(params, { replace: true });
-          return;
-        }
-        if (r.data.status === "expired") {
-          setPolling({ status: "Stripe session expired. Try again.", kind: "failed" });
-          params.delete("session_id");
-          setParams(params, { replace: true });
-          return;
-        }
-        if (attempts < maxAttempts) {
-          setTimeout(poll, 2000);
-        } else {
-          setPolling({
-            status: "Still processing. Refresh in a minute to see your tier update.",
-            kind: "failed",
-          });
-        }
+        body = r.data;
       } catch (e) {
+        if (attempts < MAX_POLLS) {
+          schedule();
+          return;
+        }
         setPolling({
-          status: formatApiError(e.response?.data?.detail) || "Failed to verify payment.",
+          status:
+            formatApiError(e.response?.data?.detail?.message) ||
+            "Could not verify the payment. Check Settings → Billing in a minute.",
           kind: "failed",
         });
+        clearParam("session_id");
+        return;
       }
+
+      // The entitlement is written by the webhook, which can arrive a moment after the
+      // browser redirect. `entitlement_tier` is what the server will actually enforce.
+      if (body.tier && body.entitlement_tier === body.tier) {
+        const known = tiersRef.current.find((t) => t.id === body.tier)?.name;
+        const name = known || body.tier.charAt(0).toUpperCase() + body.tier.slice(1);
+        setPolling({ status: `Payment confirmed — ${name} is active.`, kind: "success" });
+        finish();
+        notifyTierChanged(body.tier);
+        await refresh();
+        clearParam("session_id");
+        return;
+      }
+
+      if (body.status === "expired") {
+        setPolling({ status: "The Stripe session expired. Try again.", kind: "failed" });
+        finish();
+        clearParam("session_id");
+        return;
+      }
+
+      if (body.payment_status === "paid") {
+        setPolling({
+          status: "Payment confirmed. Activating your subscription…",
+          kind: "pending",
+        });
+      }
+
+      if (attempts < MAX_POLLS) {
+        schedule();
+        return;
+      }
+      finish();
+      setPolling({
+        status:
+          "Payment confirmed. Activation is still in progress — reload in a minute; you will not be charged twice.",
+        kind: "pending",
+      });
+      clearParam("session_id");
     };
+
     poll();
-    // eslint-disable-next-line
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    };
+    // Tiers only affect the success copy, and re-running would restart polling.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   async function subscribe(tierId) {
     if (tierId === "starter") return;
     setErr("");
+    setPlanChangeHint("");
     setLoadingTier(tierId);
     try {
       // No origin_url: the backend builds Stripe redirects from its own configuration.
       const r = await api.post("/billing/checkout", { tier: tierId });
-      // redirect to Stripe-hosted checkout
-      window.location.href = r.data.url;
+      const url = r.data?.url;
+      if (!isSafeBillingUrl(url)) {
+        setErr("Stripe returned an unexpected checkout address, so the redirect was blocked.");
+        setLoadingTier(null);
+        return;
+      }
+      window.location.assign(url);
     } catch (e) {
-      setErr(formatApiError(e.response?.data?.detail) || e.message);
+      const detail = e.response?.data?.detail;
+      if (isPlanChangeConflict(e)) {
+        setPlanChangeHint(formatApiError(detail));
+      } else {
+        setErr(formatApiError(detail) || e.message);
+      }
       setLoadingTier(null);
     }
   }
+
+  async function openPortal() {
+    setErr("");
+    setPlanChangeHint("");
+    setOpeningPortal(true);
+    try {
+      const r = await api.post("/billing/portal", {});
+      const url = r.data?.url;
+      if (!isSafeBillingUrl(url)) {
+        setErr("Stripe returned an unexpected billing address, so the redirect was blocked.");
+        setOpeningPortal(false);
+        return;
+      }
+      window.location.assign(url);
+    } catch (e) {
+      setErr(formatApiError(e.response?.data?.detail) || e.message);
+      setOpeningPortal(false);
+    }
+  }
+
+  const billing = me?.billing;
+  const summary = describeBilling(billing, me?.tier_meta?.name);
+  const configMessage = billingConfigMessage(billing?.configuration_error);
+  const portalAvailable = canManageBilling(me);
+  const hasRecurring =
+    billing?.mode === "subscription" && me?.tier && me.tier !== "starter";
 
   return (
     <div className="space-y-8" data-testid="pricing-page">
@@ -153,23 +276,89 @@ export default function Pricing() {
           Pay for the decisions that matter.
         </h1>
         <p className="text-slate-400 text-sm mt-3 leading-relaxed">
-          Start free. Upgrade when your team needs unlimited AI critique, deeper analytics,
-          and shared decision portfolios. Cancel any time.
+          Monthly subscriptions, billed through Stripe. Start free, upgrade when you need
+          more AI critique, and cancel any time — you keep access until the end of the
+          period you have already paid for.
         </p>
         {me && me.tier !== "starter" && (
           <div
             data-testid="current-tier-banner"
-            className="mt-4 inline-flex items-center gap-2 text-xs font-mono uppercase tracking-widest border border-emerald-500/40 bg-emerald-500/10 text-emerald-300 rounded-full px-3 py-1.5"
+            data-state={summary.tone}
+            className={`mt-4 inline-flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs border rounded-full px-3 py-1.5 ${
+              summary.tone === "warning"
+                ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                : summary.tone === "danger"
+                ? "border-rose-500/40 bg-rose-500/10 text-rose-200"
+                : "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+            }`}
           >
-            <Check size={12} /> You&apos;re on {me.tier_meta?.name}
-            {me.current_period_end && (
-              <span className="text-emerald-400/70">
-                · renews {me.current_period_end.slice(0, 10)}
+            <Check size={12} />
+            <span data-testid="current-tier-summary">{summary.headline}</span>
+            {billing?.mode === "subscription" && (
+              <span className="opacity-60">
+                · {summary.date ? "monthly plan" : "renewal date pending"}
               </span>
             )}
           </div>
         )}
       </div>
+
+      {billing?.payment_failed && (
+        <div
+          role="alert"
+          data-testid="payment-failed-banner"
+          className="max-w-2xl mx-auto card p-4 border border-amber-500/40 bg-amber-500/10 flex items-start gap-3"
+        >
+          <AlertTriangle size={16} className="text-amber-400 mt-0.5 shrink-0" />
+          <div className="flex-1">
+            <p className="text-sm text-amber-100 font-medium">Your last payment failed.</p>
+            <p className="text-xs text-amber-200/80 mt-1">{summary.detail}</p>
+            {portalAvailable && (
+              <button
+                onClick={openPortal}
+                disabled={openingPortal}
+                className="btn btn-secondary mt-3 disabled:opacity-60"
+                data-testid="payment-failed-manage"
+              >
+                <CreditCard size={14} />
+                {openingPortal ? "Opening…" : "Update payment method"}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {configMessage && (
+        <div
+          role="alert"
+          data-testid="billing-config-banner"
+          className="max-w-2xl mx-auto card p-4 border border-rose-500/30 bg-rose-500/5 flex items-start gap-3"
+        >
+          <AlertTriangle size={16} className="text-rose-400 mt-0.5 shrink-0" />
+          <p className="text-sm text-rose-200">{configMessage}</p>
+        </div>
+      )}
+
+      {portalAvailable && (
+        <div className="max-w-2xl mx-auto flex flex-wrap items-center justify-between gap-3 card p-4">
+          <div>
+            <div className="text-sm text-slate-200">Manage Billing</div>
+            <div className="text-xs text-slate-500">
+              Change plan, cancel, update your card, or download invoices — all handled by
+              Stripe.
+            </div>
+          </div>
+          <button
+            onClick={openPortal}
+            disabled={openingPortal}
+            className="btn btn-secondary disabled:opacity-60"
+            data-testid="manage-billing-button"
+          >
+            <CreditCard size={14} />
+            {openingPortal ? "Opening…" : "Manage Billing"}
+          </button>
+        </div>
+      )}
 
       {polling && (
         <div className="max-w-2xl mx-auto">
@@ -190,6 +379,29 @@ export default function Pricing() {
               {polling.status}
             </div>
           )}
+        </div>
+      )}
+
+      {planChangeHint && (
+        <div
+          role="status"
+          data-testid="plan-change-banner"
+          className="max-w-2xl mx-auto card p-4 border border-violet-500/30 bg-violet-500/5 flex items-start gap-3"
+        >
+          <AlertTriangle size={16} className="text-violet-300 mt-0.5 shrink-0" />
+          <div className="flex-1">
+            <p className="text-sm text-violet-100">{planChangeHint}</p>
+            {portalAvailable && (
+              <button
+                onClick={openPortal}
+                disabled={openingPortal}
+                className="btn btn-secondary mt-3 disabled:opacity-60"
+                data-testid="plan-change-manage"
+              >
+                Open Manage Billing
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -221,6 +433,7 @@ export default function Pricing() {
           const theme = TIER_THEME[t.id] || TIER_THEME.starter;
           const isCurrent = me?.tier === t.id;
           const isFree = t.price === 0;
+          const purchasable = isCheckoutAvailable(me, t.id);
           return (
             <div
               key={t.id}
@@ -279,17 +492,43 @@ export default function Pricing() {
                 >
                   Continue free
                 </button>
+              ) : hasRecurring ? (
+                // Changing a live subscription goes through Stripe so proration and the
+                // downgrade schedule are applied by the party that owns the billing. An
+                // expired subscription is not live: the backend allows a fresh Checkout
+                // (see _checkout_blocker), so it falls through to the subscribe button.
+                <button
+                  onClick={portalAvailable ? openPortal : undefined}
+                  disabled={!portalAvailable || openingPortal}
+                  className={`btn w-full justify-center disabled:opacity-60 ${
+                    t.id === "pro" ? "btn-primary" : "btn-secondary"
+                  }`}
+                  data-testid={`tier-btn-${t.id}`}
+                  title={
+                    portalAvailable
+                      ? "Change plans from Manage Billing"
+                      : "Plan changes need a Stripe billing profile"
+                  }
+                >
+                  <CreditCard size={14} />
+                  {portalAvailable ? "Change plan" : "Unavailable"}
+                </button>
               ) : (
                 <button
                   onClick={() => subscribe(t.id)}
-                  disabled={loadingTier === t.id}
+                  disabled={loadingTier === t.id || !purchasable}
                   className={`btn w-full justify-center ${
                     t.id === "pro" ? "btn-primary" : "btn-secondary"
                   } disabled:opacity-60`}
                   data-testid={`tier-btn-${t.id}`}
+                  title={purchasable ? undefined : "Subscription billing is not configured"}
                 >
-                  {loadingTier === t.id ? "Redirecting…" : `Upgrade to ${t.name}`}
-                  <ArrowRight size={14} />
+                  {loadingTier === t.id
+                    ? "Redirecting…"
+                    : purchasable
+                    ? `Subscribe to ${t.name}`
+                    : "Unavailable"}
+                  {purchasable && <ArrowRight size={14} />}
                 </button>
               )}
             </div>
@@ -298,8 +537,15 @@ export default function Pricing() {
       </div>
 
       <div className="max-w-3xl mx-auto text-center text-[11px] font-mono text-slate-600 leading-relaxed">
-        Payments processed securely by Stripe · Test mode · Use card{" "}
-        <span className="text-slate-400">4242 4242 4242 4242</span> any future date · any CVC
+        Payments processed securely by Stripe. Subscriptions renew monthly until canceled.
+        {SHOW_TEST_CARDS && (
+          <>
+            {" "}
+            · Test mode · Use card{" "}
+            <span className="text-slate-400">4242 4242 4242 4242</span> · any future date · any
+            CVC
+          </>
+        )}
       </div>
     </div>
   );

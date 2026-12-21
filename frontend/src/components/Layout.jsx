@@ -19,6 +19,7 @@ import {
 import { useAuth } from "@/contexts/AuthContext";
 import Logo from "@/components/Logo";
 import api from "@/lib/api";
+import { TIER_CHANGED_EVENT, billingStateKey, formatBillingDate } from "@/lib/billing";
 
 const navItems = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, tid: "nav-dashboard", end: true },
@@ -61,14 +62,51 @@ export default function Layout() {
     setNavOpen(false);
   }, [user?.id]);
 
-  React.useEffect(() => {
-    api.get("/billing/me").then((r) => setTier(r.data)).catch(() => {});
+  // The badge follows the server's answer, and is re-read after a confirmed tier change so
+  // an upgrade shows up without a reload. A failed payment is surfaced here too, because the
+  // topbar is the one place a subscriber cannot miss.
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      api
+        .get("/billing/me")
+        .then((r) => {
+          if (alive) setTier(r.data);
+        })
+        .catch(() => {});
+    };
+    load();
+    const onTierChanged = () => load();
+    window.addEventListener(TIER_CHANGED_EVENT, onTierChanged);
+    return () => {
+      alive = false;
+      window.removeEventListener(TIER_CHANGED_EVENT, onTierChanged);
+    };
   }, []);
 
   async function onLogout() {
     await logout();
     navigate("/login");
   }
+
+  // The badge names the effective tier the server granted, never the raw Stripe status: a
+  // canceled subscription with paid time left is still Pro, and saying otherwise would imply
+  // access had already been lost. A scheduled or completed cancellation is called out with a
+  // suffix and a title instead of replacing the tier.
+  const tierState = billingStateKey(tier?.billing, tier?.tier);
+  const tierEndsOn = formatBillingDate(tier?.billing?.current_period_end);
+  const tierEnding = tierState === "scheduled_cancel" || tierState === "canceled";
+  const tierBadgeTitle = tier?.billing?.payment_failed
+    ? "Your last payment failed — open Pricing to update it"
+    : tierState === "scheduled_cancel"
+    ? tierEndsOn
+      ? `Your plan cancels on ${tierEndsOn} — paid access continues until then`
+      : "Your plan cancels at the end of the period"
+    : tierState === "canceled"
+    ? tierEndsOn
+      ? `Canceled — paid access continues until ${tierEndsOn}`
+      : "Canceled — paid access is ending"
+    : undefined;
 
   return (
     <div className="min-h-screen flex bg-grid" data-testid="app-layout">
@@ -192,8 +230,11 @@ export default function Layout() {
             <NavLink
               to="/pricing"
               data-testid="topbar-tier-badge"
+              title={tierBadgeTitle}
               className={`hidden md:inline-flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-widest border rounded-full px-3 py-1.5 transition ${
-                tier.tier === "team"
+                tier.billing?.payment_failed
+                  ? "border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/15"
+                  : tier.tier === "team"
                   ? "border-blue-500/40 bg-blue-500/10 text-blue-200 hover:bg-blue-500/15"
                   : tier.tier === "pro"
                   ? "border-violet-500/40 bg-violet-500/10 text-violet-200 hover:bg-violet-500/15"
@@ -209,6 +250,19 @@ export default function Layout() {
                 <>
                   <Crown size={12} />
                   {tier.tier_meta?.name}
+                  {tierEnding && (
+                    <span
+                      data-testid="topbar-tier-ending"
+                      className="text-amber-300/80 normal-case tracking-normal"
+                    >
+                      · ends
+                    </span>
+                  )}
+                  {tier.billing?.payment_failed && (
+                    <span data-testid="topbar-tier-payment-failed" aria-label="payment failed">
+                      !
+                    </span>
+                  )}
                 </>
               )}
             </NavLink>

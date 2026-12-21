@@ -292,16 +292,16 @@ crash at import, not a soft degradation.
 | `GEMINI_TIMEOUT_S` | no | default `60` |
 | `MAX_CHAT_ATTEMPTS` | no | default `3` |
 | `CHAT_ATTEMPT_LEASE_SECONDS` | no | default `180`; must exceed `GEMINI_TIMEOUT_S` or the app refuses to start |
-| `ENVIRONMENT` | no | `development` / `local` → non-`Secure`, `SameSite=Lax` cookies |
-| `COOKIE_SECURE`, `COOKIE_SAMESITE` | no | explicit overrides |
-| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | no | seed account; skipped unless password is 12+ chars |
-| `DEMO_EMAIL` / `DEMO_PASSWORD` | no | same rule |
+| `ENVIRONMENT` | **required in production** | set `ENVIRONMENT=production` explicitly; omitted means `development` (not auto-detected). Production startup rejects non-HTTPS origins/disabled Secure cookies and test-mode Stripe keys |
+| `COOKIE_SECURE`, `COOKIE_SAMESITE` | no | explicit overrides; `COOKIE_SECURE` cannot be disabled outside development |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | development only | seed account; skipped unless password is 12+ chars. Production never creates it, even when set |
+| `DEMO_EMAIL` / `DEMO_PASSWORD` | development only | same rule; production never creates it or sample decisions |
 | `UPLOAD_DIR` | no | defaults to `<repo>/uploads` |
-| `FRONTEND_URL` | for OAuth/CORS | default `http://localhost:3000` |
+| `FRONTEND_URL` | for OAuth/CORS | default `http://localhost:3000`; must be `https://` outside development |
 | `SALESFORCE_*`, `HUBSPOT_*` | no | see [Integrations](#integrations-and-billing) |
-| `STRIPE_API_KEY` | for billing | without it checkout reports "not configured" |
-| `STRIPE_WEBHOOK_SECRET` | for billing | without it the webhook returns `503` |
-| `STRIPE_SUCCESS_URL` | no | pins the redirect origin; recommended in production |
+| `STRIPE_API_KEY` | for billing | without it checkout reports "not configured"; a test-mode key is rejected at startup outside development |
+| `STRIPE_WEBHOOK_SECRET` | for billing | without it the webhook returns `503`; startup refuses to run outside development |
+| `STRIPE_SUCCESS_URL` | production | required outside development; pins the checkout redirect origin |
 
 ### 3. Frontend
 
@@ -354,11 +354,13 @@ follow the deployment environment so login works over both HTTP and HTTPS:
 | `ENVIRONMENT` | `Secure` | `SameSite` |
 | --- | --- | --- |
 | `development` / `dev` / `local` | not set | `lax` |
-| anything else (e.g. `production`) | set | `none` |
+| anything else (e.g. `production`) | set | `lax` by default; `none` only when explicitly configured |
 
-Overridable explicitly with `COOKIE_SECURE` and `COOKIE_SAMESITE`. Logout clears the
-cookies with the same attributes they were issued with, which is what makes the deletion
-take effect.
+Overridable explicitly with `COOKIE_SECURE` and `COOKIE_SAMESITE`. Outside development,
+startup refuses to run if Secure cookies are explicitly disabled, if `FRONTEND_URL` or any
+trusted origin is not `https://`, or if Stripe is configured for test mode. Logout clears
+the cookies with the same attributes they were issued with, which is what makes the
+deletion take effect.
 
 The access token's lifetime is 24 hours and it is the only cookie `get_current_user`
 reads (a `Authorization: Bearer` header is accepted as a fallback for non-browser clients).
@@ -504,22 +506,29 @@ quote user content.
 
 ### Stripe — implemented, sandbox-verified
 
-- `POST /api/billing/checkout` creates a **one-time** Checkout Session
-  (`mode="payment"`) priced from the server-side tier table. The client never supplies the
-  amount.
+- `POST /api/billing/checkout` creates a **monthly recurring subscription** Checkout
+  Session (`mode="subscription"`) from a server-configured Price ID. The client never
+  supplies a price, amount, customer or entitlement.
 - The transaction row is written *before* the session is created, under a
   `client_reference_id` chosen server-side. Stripe can fire `checkout.session.completed`
   from inside `Session.create()`, and a row inserted afterwards does not exist yet when
   the webhook looks for it — which silently dropped grants in an earlier iteration.
 - The webhook verifies the signature against `STRIPE_WEBHOOK_SECRET`. Unset secret →
   `503`; failed verification → `400`. No path trusts an unverified payload, which would
-  let anyone grant themselves a paid tier.
-- Only `checkout.session.completed` and `checkout.session.async_payment_succeeded` grant
-  access. A settled session that cannot be matched to a transaction returns `503` so
-  Stripe retries, rather than `200` after taking the customer's money.
-- The grant is a 30-day `current_period_end`. There is no subscription object, no
-  renewal, no invoice handling, and no cancellation flow — this is a paid-access window,
-  not recurring billing.
+  let anyone grant themselves a paid tier. `livemode` must match the configured key mode.
+- Only the explicit allowlist is consumed: Checkout completion/failure, `invoice.paid` /
+  `invoice.payment_failed`, `customer.subscription.created|updated|deleted`, and the
+  record-only refund/dispute events listed below. A settled session that cannot be matched
+  to a transaction returns `503` so Stripe retries, rather than `200` after taking the
+  customer's money.
+- Entitlement is recurring and fails closed: a verified paid invoice sets `paid_through`,
+  and `past_due` is bounded by `BILLING_GRACE_DAYS`. Legacy one-time grants are preserved,
+  never converted.
+- **Refund and dispute events are record-only.** `refund.created|updated|failed` and
+  `charge.dispute.created|updated|closed` create or update one `billing_exceptions` case per
+  Stripe reference and payment mode. They never change a subscription, `paid_through`, grace
+  period, entitlement or tier. A human reviews the case. See
+  [docs/BILLING_EXCEPTIONS.md](docs/BILLING_EXCEPTIONS.md).
 
 **Not verified:** the webhook has not been exercised against a public HTTPS endpoint. Doing
 so requires a deployment decision and a dashboard-configured endpoint. Until then it is
@@ -573,7 +582,7 @@ anything. Within that constraint there are three tiers:
 
 | Tier | Modules | What it does |
 | --- | --- | --- |
-| Offline, in-process | `test_chat_status.py`, `test_chat_idempotency.py` | Calls handlers directly with `server.db` monkeypatched. Never performs an HTTP request to the app, never calls Gemini or Stripe. |
+| Offline, in-process | `test_chat_status.py`, `test_chat_idempotency.py`, `test_billing_*.py` | Calls handlers directly with `server.db` monkeypatched. Never performs an HTTP request to the app, never calls Gemini or Stripe. |
 | Live HTTP | `backend_test.py`, `test_phase0.py`, `test_iteration2.py`, `test_limits.py`, `test_db_safety.py`, `test_chat_idempotency_http.py` | Real HTTP against the started server, covering routing, auth, serialization and status codes. Chat HTTP tests resolve against pre-seeded rows, so they return before dispatch. |
 | External service | `backend_test.py::TestChat` (2 tests), `test_iteration3.py` (Stripe) | Genuine Gemini and Stripe API calls. Skipped when the corresponding key is absent; they spend real requests when it is present. Point `STRIPE_API_KEY` at a test-mode key. |
 
@@ -711,16 +720,36 @@ repository contains no Dockerfile, no compose file and no CI configuration. The 
 describe what a deployment would require; they are not a record of a working one.
 
 1. Provision MongoDB (Atlas or self-hosted) and set `MONGO_URL` / `DB_NAME`.
-2. Set `ENVIRONMENT=production`, a strong `JWT_SECRET`, and distinct seeded-account
-   passwords or none at all.
-3. Serve the frontend over HTTPS (or set `COOKIE_SECURE` / `COOKIE_SAMESITE` explicitly
-   to match your topology). Cross-site cookies require `SameSite=None` **and** `Secure`,
-   which requires HTTPS.
-4. Set `FRONTEND_URL` to the public frontend origin so CORS and OAuth redirects work.
-5. Build the SPA with `REACT_APP_BACKEND_URL` pointing at the public API origin, then
+2. **Set `ENVIRONMENT=production` explicitly.** This is mandatory. The process cannot tell
+   a production host from a developer laptop; omitting `ENVIRONMENT` keeps the development
+   defaults (non-`Secure` cookies, localhost origins, legacy-token tolerance and account
+   seeding). It is never auto-detected.
+3. Set a strong `JWT_SECRET`. Set `FRONTEND_URL` to the public `https://` frontend origin
+   and ensure every entry in `EXTRA_TRUSTED_ORIGINS` is also `https://`. Serve the frontend
+   and API over HTTPS; do not disable Secure cookies. Startup refuses a non-development
+   environment with `COOKIE_SECURE` false, a non-HTTPS `FRONTEND_URL`/trusted origin, or
+   missing `STRIPE_SUCCESS_URL` / `STRIPE_WEBHOOK_SECRET`.
+4. Configure Stripe with a **live-mode** key, the recurring Pro/Team Price IDs,
+   `STRIPE_WEBHOOK_SECRET` and `STRIPE_SUCCESS_URL`. Outside development startup refuses
+   a test-mode key; `BILLING_LIVE_ENABLED=1` is required to enable live checkout/portal.
+   Register the webhook endpoint at the public HTTPS API origin and subscribe it to the
+   Checkout, invoice, subscription, `refund.created|updated|failed` and
+   `charge.dispute.created|updated|closed` events. No additional environment variable is
+   required for exception handling; the `billing_exceptions` indexes are created and
+   verified at startup.
+5. Keep `ADMIN_PASSWORD` and `DEMO_PASSWORD` unset in production. Startup creates and
+   verifies MongoDB indexes in every environment (an index failure aborts startup), but
+   **production never creates admin/demo accounts or sample decisions**, even if those
+   variables are set, and never deletes or modifies existing accounts or decisions.
+6. To provision a production administrator, use a separate explicit administrative step,
+   not startup seeding. Either register the intended account through the normal sign-up
+   flow and then promote that exact `users` document to `role: "admin"` with a trusted
+   one-off database operation (never a broad update), or insert an explicit admin document
+   from a one-off script/console using `server.hash_password` on a password read via
+   `getpass` (12+ characters). Never pass passwords on a command line, log them, or store
+   them in source control.
+7. Build the SPA with `REACT_APP_BACKEND_URL` pointing at the public API origin, then
    serve `frontend/build` from a static host or reverse proxy.
-6. Register the Stripe webhook endpoint and set `STRIPE_WEBHOOK_SECRET`. Without it the
-   endpoint correctly refuses all events (`503`), so upgrades will not apply.
 
 Port 8000 is the documented default, but there is no requirement to keep it; the only
 coupling is `REACT_APP_BACKEND_URL` on the client and the OAuth redirect URIs registered

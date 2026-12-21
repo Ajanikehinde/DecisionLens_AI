@@ -1,11 +1,13 @@
 import React, { useState } from "react";
-import { useNavigate, Link } from "react-router-dom";
+import { useNavigate, useLocation, Link } from "react-router-dom";
 import { Brain, ArrowRight } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
+import { safeRedirectPath } from "@/lib/redirect";
 
 export default function Register() {
   const { register } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -18,7 +20,8 @@ export default function Register() {
     setLoading(true);
     const r = await register(email, password, name);
     setLoading(false);
-    if (r.ok) navigate("/");
+    // Same rule as Login: a visitor who was sent here from a protected page returns to it.
+    if (r.ok) navigate(safeRedirectPath(location.state?.from), { replace: true });
     else setError(r.error);
   }
 
@@ -59,7 +62,7 @@ export default function Register() {
           data-testid="reg-password"
           className="input mb-4"
           type="password"
-          minLength={6}
+          minLength={8}
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           required

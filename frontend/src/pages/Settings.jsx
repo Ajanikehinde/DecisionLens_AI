@@ -1,6 +1,17 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/contexts/AuthContext";
-import { User, Bell, Lock, Check, AlertTriangle } from "lucide-react";
+import api, { formatApiError } from "@/lib/api";
+import {
+  billingConfigMessage,
+  billingStateKey,
+  billingStateLabel,
+  canManageBilling,
+  describeBilling,
+  formatBillingDate,
+  isSafeBillingUrl,
+} from "@/lib/billing";
+import { User, Bell, Lock, Check, AlertTriangle, CreditCard } from "lucide-react";
 
 // The API Keys panel was removed: it rendered a hardcoded placeholder key next to a
 // button that did nothing, which read as a working feature. Notification toggles are
@@ -8,6 +19,7 @@ import { User, Bell, Lock, Check, AlertTriangle } from "lucide-react";
 const TABS = [
   { key: "profile", label: "Profile", icon: User },
   { key: "notifications", label: "Notifications", icon: Bell },
+  { key: "billing", label: "Billing", icon: CreditCard },
   { key: "security", label: "Security", icon: Lock },
 ];
 
@@ -18,9 +30,23 @@ const NOTIFICATIONS = [
   "Stakeholder mentions",
 ];
 
+const TAB_KEYS = TABS.map((t) => t.key);
+const DEFAULT_TAB = "profile";
+
+// The selected tab lives in the URL (`?tab=billing`), not in component state. A refresh
+// remounts this page, and local state would silently drop the customer back on Profile
+// while the address bar still read /settings. Only a known tab id is honoured; anything
+// else (typo, stale link, `?tab[]=`) falls back to Profile instead of rendering nothing.
+function readTab(params) {
+  const raw = String(params.get("tab") || "").trim().toLowerCase();
+  return TAB_KEYS.includes(raw) ? raw : DEFAULT_TAB;
+}
+
 export default function Settings() {
   const { user, updateProfile, changePassword } = useAuth();
-  const [tab, setTab] = useState("profile");
+  const [params, setParams] = useSearchParams();
+  const tab = readTab(params);
+  const navigate = useNavigate();
 
   const [name, setName] = useState(user?.name || "");
   const [savingProfile, setSavingProfile] = useState(false);
@@ -34,10 +60,87 @@ export default function Settings() {
 
   const [prefs, setPrefs] = useState({});
 
+  // Billing is loaded on demand: the tab is one of four, and most visits never open it.
+  const [billingMe, setBillingMe] = useState(null);
+  const [billingLoading, setBillingLoading] = useState(false);
+  const [billingError, setBillingError] = useState(null);
+  const [billingNotice, setBillingNotice] = useState(null);
+  const [openingPortal, setOpeningPortal] = useState(false);
+
   // Keep the field in sync when the auth context finishes loading or refreshes.
   useEffect(() => {
     if (user?.name) setName(user.name);
   }, [user?.name]);
+
+  const loadBilling = useCallback(async () => {
+    setBillingLoading(true);
+    setBillingError(null);
+    try {
+      const r = await api.get("/billing/me");
+      setBillingMe(r.data);
+    } catch (e) {
+      setBillingError(formatApiError(e.response?.data?.detail));
+    } finally {
+      setBillingLoading(false);
+    }
+  }, []);
+
+  // Stripe sends the customer back to /settings?billing=portal. Open the Billing tab via
+  // the URL and re-read state rather than trusting the return trip: the webhook may still
+  // be landing, so the date on screen is whatever the server last verified. The query is
+  // rewritten in place so Back does not bounce through the portal-return URL.
+  useEffect(() => {
+    if (params.get("billing") !== "portal") return;
+    setBillingNotice(
+      "Returned from Manage Billing. Cancellations and card changes can take a few seconds to appear here."
+    );
+    const next = new URLSearchParams(params);
+    next.delete("billing");
+    next.set("tab", "billing");
+    setParams(next, { replace: true });
+  }, [params, setParams]);
+
+  // One fetch per visit to the Billing tab, which covers clicking it, a direct
+  // /settings?tab=billing link, a refresh on that URL and a return from the portal.
+  // Leaving the tab resets the latch so coming back re-reads the latest state.
+  const billingFetchedForVisit = useRef(false);
+  useEffect(() => {
+    if (tab !== "billing") {
+      billingFetchedForVisit.current = false;
+      return;
+    }
+    if (billingFetchedForVisit.current) return;
+    billingFetchedForVisit.current = true;
+    loadBilling();
+  }, [tab, loadBilling]);
+
+  function selectTab(key) {
+    if (!TAB_KEYS.includes(key) || key === tab) return;
+    const next = new URLSearchParams(params);
+    next.set("tab", key);
+    // A push, not a replace: Back/Forward move between tabs like any other navigation.
+    setParams(next);
+  }
+
+  async function openPortal() {
+    setBillingError(null);
+    setOpeningPortal(true);
+    try {
+      const r = await api.post("/billing/portal", {});
+      const url = r.data?.url;
+      if (!isSafeBillingUrl(url)) {
+        setBillingError(
+          "Stripe returned an unexpected billing address, so the redirect was blocked."
+        );
+        return;
+      }
+      window.location.assign(url);
+    } catch (e) {
+      setBillingError(formatApiError(e.response?.data?.detail) || e.message);
+    } finally {
+      setOpeningPortal(false);
+    }
+  }
 
   async function onSaveProfile(e) {
     e.preventDefault();
@@ -83,7 +186,7 @@ export default function Settings() {
       setCurrentPw("");
       setNewPw("");
       setConfirmPw("");
-      setPwMsg({ kind: "ok", text: "Password changed." });
+      setPwMsg({ kind: "ok", text: "Password changed. Other devices have been signed out." });
     } else {
       setPwMsg({ kind: "error", text: r.error });
     }
@@ -107,6 +210,31 @@ export default function Settings() {
     );
   }
 
+  const billing = billingMe?.billing;
+  const summary = describeBilling(billing, billingMe?.tier_meta?.name);
+  const periodDate = formatBillingDate(billing?.current_period_end);
+  const graceDate = formatBillingDate(billing?.grace_until);
+  const portalAvailable = canManageBilling(billingMe);
+  const configMessage = billingConfigMessage(billing?.configuration_error);
+  const stateKey = billingStateKey(
+    billing,
+    billingMe?.tier_meta?.id || billingMe?.tier_meta?.name
+  );
+  const stateLabel = billingStateLabel(stateKey);
+  // Each date means exactly one thing. "Renews" on a one-time pass or "access ends" on an
+  // auto-renewing plan would both be misleading about money; "Renews" on an expired
+  // subscription would be actively false.
+  const periodLabel =
+    stateKey === "past_due"
+      ? "Grace period ends"
+      : stateKey === "trialing"
+      ? "First charge"
+      : stateKey === "expired"
+      ? "Ended"
+      : stateKey === "active"
+      ? "Renews"
+      : "Access ends";
+
   return (
     <div className="space-y-6" data-testid="settings-page">
       <div>
@@ -122,7 +250,7 @@ export default function Settings() {
             return (
               <button
                 key={t.key}
-                onClick={() => setTab(t.key)}
+                onClick={() => selectTab(t.key)}
                 data-testid={`settings-tab-${t.key}`}
                 role="tab"
                 aria-selected={active}
@@ -232,6 +360,147 @@ export default function Settings() {
             </div>
           )}
 
+          {tab === "billing" && (
+            <div
+              className="space-y-4"
+              data-testid="settings-billing"
+              role="tabpanel"
+              id="settings-panel-billing"
+              aria-labelledby="settings-tabbtn-billing"
+            >
+              <h2 className="font-sora text-lg font-semibold">Billing</h2>
+
+              {billingNotice && (
+                <p data-testid="billing-notice" className="text-sm text-emerald-400">
+                  {billingNotice}
+                </p>
+              )}
+
+              {billingLoading && !billingMe && (
+                <p className="text-sm text-slate-400">Loading billing details…</p>
+              )}
+
+              {billingError && (
+                <div
+                  role="alert"
+                  data-testid="billing-error"
+                  className="text-sm text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-lg px-3 py-2 flex items-start gap-2"
+                >
+                  <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+                  <div className="flex-1">
+                    <p>{billingError}</p>
+                    <button
+                      onClick={loadBilling}
+                      className="btn btn-secondary mt-2"
+                      data-testid="billing-retry"
+                    >
+                      Try again
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {billingMe && (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-3 border border-white/5 rounded-lg p-4">
+                    <div>
+                      <div className="text-sm text-white" data-testid="billing-plan">
+                        {billingMe.tier_meta?.name}
+                        {billingMe.tier_meta?.recurring && billingMe.tier_meta?.price > 0 && (
+                          <span className="text-slate-400">
+                            {" "}
+                            · ${billingMe.tier_meta.price.toFixed(0)} / month
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-slate-500 mt-1" data-testid="billing-summary">
+                        {summary.headline}
+                      </div>
+                    </div>
+                    <span
+                      data-testid="billing-status"
+                      className={`text-[10px] font-mono uppercase tracking-widest border rounded-full px-2.5 py-1 ${
+                        summary.tone === "danger"
+                          ? "border-rose-500/40 bg-rose-500/10 text-rose-200"
+                          : summary.tone === "warning"
+                          ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
+                          : summary.tone === "active"
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                          : "border-white/10 bg-white/5 text-slate-300"
+                      }`}
+                    >
+                      {stateLabel}
+                    </span>
+                  </div>
+
+                  <p className="text-xs text-slate-400 leading-relaxed" data-testid="billing-detail">
+                    {summary.detail}
+                  </p>
+
+                  {periodDate && (
+                    <div className="flex items-center justify-between text-sm">
+                      <span className="text-slate-400" data-testid="billing-period-label">
+                        {periodLabel}
+                      </span>
+                      <span className="font-mono text-slate-200" data-testid="billing-period-date">
+                        {periodDate}
+                      </span>
+                    </div>
+                  )}
+
+                  {billing?.payment_failed && (
+                    <div
+                      role="alert"
+                      data-testid="billing-payment-failed"
+                      className="text-sm text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-2"
+                    >
+                      The last payment did not go through.
+                      {graceDate
+                        ? ` Access continues until ${graceDate}; update your card before then.`
+                        : " Update your payment method to avoid losing access."}
+                    </div>
+                  )}
+
+                  {configMessage && (
+                    <p
+                      data-testid="billing-config-error"
+                      className="text-sm text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-lg px-3 py-2"
+                    >
+                      {configMessage}
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {portalAvailable ? (
+                      <button
+                        onClick={openPortal}
+                        disabled={openingPortal}
+                        className="btn btn-primary disabled:opacity-60"
+                        data-testid="billing-manage"
+                      >
+                        <CreditCard size={14} />
+                        {openingPortal ? "Opening…" : "Manage Billing"}
+                      </button>
+                    ) : (
+                      <p className="text-xs text-slate-500" data-testid="billing-no-customer">
+                        {billing?.mode === "legacy_one_time"
+                          ? "This one-time pass has no Stripe billing profile, so there is nothing to manage."
+                          : "No Stripe billing profile yet. Choose a plan to create one."}
+                      </p>
+                    )}
+                    <button
+                      onClick={() => navigate("/pricing")}
+                      className="btn btn-secondary"
+                      data-testid="billing-view-plans"
+                    >
+                      View plans
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
           {tab === "security" && (
             <form
               onSubmit={onChangePassword}
@@ -298,7 +567,8 @@ export default function Settings() {
                 </div>
               </div>
               <p className="text-[11px] text-slate-500">
-                Minimum 8 characters. Your current session stays signed in.
+                Minimum 8 characters. This browser stays signed in; every other device is
+                signed out.
               </p>
               <StatusMessage msg={pwMsg} />
               <button

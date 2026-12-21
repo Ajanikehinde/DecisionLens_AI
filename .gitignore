@@ -125,3 +125,9 @@ Thumbs.db
 
 # Test reports
 test_reports/
+
+# Local database migration backups
+/migration_backups/
+/.gitconfig
+/.emergent/
+/compose.yaml.*.bak
