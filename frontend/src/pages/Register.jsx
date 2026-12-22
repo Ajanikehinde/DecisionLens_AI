@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { useNavigate, useLocation, Link } from "react-router-dom";
-import { Brain, ArrowRight } from "lucide-react";
+import { ArrowRight } from "lucide-react";
+import Logo from "@/components/Logo";
 import { useAuth } from "@/contexts/AuthContext";
 import { safeRedirectPath } from "@/lib/redirect";
 
@@ -29,9 +30,11 @@ export default function Register() {
     <div className="min-h-screen flex items-center justify-center p-6" data-testid="register-page">
       <form onSubmit={onSubmit} className="w-full max-w-md card p-8" data-testid="register-form">
         <div className="flex items-center gap-2 mb-6">
-          <div className="w-9 h-9 rounded-lg bg-violet-600/20 border border-violet-500/30 flex items-center justify-center glow-violet">
-            <Brain size={18} className="text-violet-300" />
-          </div>
+          <Logo
+            variant="mark"
+            className="w-10 h-10 shrink-0"
+            alt="DecisionLens AI"
+          />
           <div className="font-sora text-lg font-semibold">DecisionLens AI</div>
         </div>
 

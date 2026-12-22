@@ -5,12 +5,6 @@ import { useAuth } from "@/contexts/AuthContext";
 import { safeRedirectPath } from "@/lib/redirect";
 import Logo from "@/components/Logo";
 
-// Only emails are shown to the user. Passwords are never bundled into the client,
-// so this form cannot leak a credential the way a hardcoded default would.
-const DEMO_EMAIL = process.env.REACT_APP_DEMO_EMAIL || "demo@decisionlens.ai";
-const ADMIN_EMAIL = process.env.REACT_APP_ADMIN_EMAIL || "admin@decisionlens.ai";
-const showDemoHint = process.env.REACT_APP_SHOW_DEMO_HINT === "true";
-
 export default function Login() {
   const navigate = useNavigate();
   const location = useLocation();
@@ -88,7 +82,7 @@ export default function Login() {
           <div className="label-eyebrow mb-2">Sign In</div>
           <h2 className="font-sora text-3xl font-semibold mb-1">Welcome back.</h2>
           <p className="text-slate-400 text-sm mb-8">
-            Use the demo account or your own.
+            Sign in to your DecisionLens AI account.
           </p>
 
           <label htmlFor="login-email-2" className="text-xs text-slate-400 mb-1 block">Email</label>
@@ -136,21 +130,7 @@ export default function Login() {
             </Link>
           </div>
 
-          {showDemoHint ? (
-            <div
-              className="mt-8 text-[11px] font-mono text-slate-600 leading-relaxed"
-              data-testid="login-demo-hint"
-            >
-              Demo: {DEMO_EMAIL} · see DEMO_PASSWORD in backend/.env
-              <br />
-              Admin: {ADMIN_EMAIL} · see ADMIN_PASSWORD in backend/.env
-            </div>
-          ) : (
-            <div className="mt-8 text-[11px] font-mono text-slate-600 leading-relaxed">
-              Seeded demo and admin accounts are created from ADMIN_EMAIL / ADMIN_PASSWORD
-              and DEMO_EMAIL / DEMO_PASSWORD in backend/.env.
-            </div>
-          )}
+
         </form>
       </div>
     </div>
