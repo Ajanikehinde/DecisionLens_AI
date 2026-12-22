@@ -26,7 +26,7 @@ from uuid import UUID
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, APIRouter, HTTPException, Request, Response, Depends, Query, UploadFile, File, Form
-from fastapi.responses import StreamingResponse, RedirectResponse, JSONResponse
+from fastapi.responses import StreamingResponse, RedirectResponse, JSONResponse, FileResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -4017,6 +4017,60 @@ async def list_attachments(decision_id: str, user=Depends(get_current_user)):
         a.pop("extracted_text", None)
         out.append(a)
     return out
+
+
+@api.get("/decisions/{decision_id}/attachments/{att_id}/download")
+async def download_attachment(
+    decision_id: str,
+    att_id: str,
+    user=Depends(get_current_user),
+):
+    dec = await db.decisions.find_one({
+        "id": decision_id,
+        "user_id": user["id"],
+    })
+    if not dec:
+        raise HTTPException(status_code=404, detail="Decision not found")
+
+    att = await db.attachments.find_one({
+        "id": att_id,
+        "decision_id": decision_id,
+        "user_id": user["id"],
+    })
+    if not att:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+
+    try:
+        path = _attachment_path(att.get("stored_name"), att_id)
+    except ValueError as exc:
+        logger.warning("Refusing unsafe attachment download path")
+        raise HTTPException(
+            status_code=500,
+            detail="Attachment storage metadata is invalid",
+        ) from exc
+
+    if (
+        path.is_symlink()
+        or not path.is_file()
+        or path.resolve().parent != UPLOAD_DIR.resolve()
+    ):
+        raise HTTPException(status_code=404, detail="Attachment file not found")
+
+    filename = Path(str(att.get("filename") or "document")).name
+    filename = re.sub(r"[\x00-\x1f\x7f]", "", filename).strip()
+    if not filename:
+        filename = "document"
+
+    return FileResponse(
+        path,
+        filename=filename,
+        media_type="application/octet-stream",
+        content_disposition_type="attachment",
+        headers={
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @api.delete("/decisions/{decision_id}/attachments/{att_id}")

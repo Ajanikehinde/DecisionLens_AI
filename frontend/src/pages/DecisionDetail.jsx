@@ -4,6 +4,7 @@ import {
   Save,
   Trash2,
   Upload,
+  Download,
   FileText,
   MessageSquare,
   Clock,
@@ -505,6 +506,30 @@ export default function DecisionDetail() {
     }
   }
 
+  async function downloadAttachment(att) {
+    setErr("");
+    try {
+      const response = await api.get(
+        `/decisions/${id}/attachments/${att.id}/download`,
+        { responseType: "blob" }
+      );
+
+      const blob = response.data;
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement("a");
+
+      link.href = url;
+      link.download = att.filename || "document";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+    } catch (error) {
+      setErr("Could not download this document. Please try again.");
+    }
+  }
+
   async function deleteAttachment(attId) {
     if (!window.confirm("Delete this attachment?")) return;
     await api.delete(`/decisions/${id}/attachments/${attId}`);
@@ -897,7 +922,16 @@ export default function DecisionDetail() {
                     <FileText size={14} className="text-violet-300" />
                   </div>
                   <div className="min-w-0">
-                    <div className="text-sm text-slate-200 truncate">{a.filename}</div>
+                    <button
+                      type="button"
+                      onClick={() => downloadAttachment(a)}
+                      className="text-sm text-slate-200 truncate hover:text-violet-300 hover:underline text-left"
+                      title={`Download ${a.filename}`}
+                      data-testid={`download-attachment-${a.id}`}
+                    >
+                      <Download size={13} className="inline mr-1" />
+                      {a.filename}
+                    </button>
                     <div className="text-[11px] font-mono text-slate-500">
                       {a.ext.replace(".", "").toUpperCase()} · {fmtBytes(a.size)}
                       {a.extraction_status === "empty" && (
