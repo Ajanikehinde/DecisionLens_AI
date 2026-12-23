@@ -26,7 +26,26 @@ jest.mock("@/components/Markdown", () => {
   const React = require("react");
   return {
     __esModule: true,
-    default: ({ children }) => React.createElement("span", null, children),
+    default: ({ children, onAttachmentDownload }) => {
+      const text = String(children || "");
+      const match = text.match(
+        /\[E[1-9][0-9]*\]\(\/api\/decisions\/([A-Za-z0-9_-]+)\/attachments\/([A-Za-z0-9_-]+)\/download\)/
+      );
+
+      if (match && onAttachmentDownload) {
+        return React.createElement(
+          "button",
+          {
+            type: "button",
+            "data-testid": "mock-evidence-download",
+            onClick: () => onAttachmentDownload(match[1], match[2]),
+          },
+          "Download evidence"
+        );
+      }
+
+      return React.createElement("span", null, children);
+    },
   };
 });
 
@@ -460,5 +479,144 @@ describe("existing chat behaviour", () => {
       container.querySelector('[data-testid="chat-session-label"]').textContent,
     ).toContain("cccccccc");
     expect(container.querySelector('[data-testid="chat-input"]').value).toBe("");
+  });
+});
+
+
+describe("evidence attachment downloads", () => {
+  const evidenceReply =
+    "QA pending [E1].\n\n" +
+    "Sources (references verified; claim support not independently verified):\n" +
+    "- [E1](/api/decisions/decision-123/attachments/attachment-456/download) qa-report.txt";
+
+  async function openEvidenceConversation() {
+    saveView(U1, { mode: "session", sessionId: S1 });
+
+    wireApi({
+      sessions: [{ session_id: S1, preview: "QA review", last_ts: ISO }],
+      histories: {
+        [S1]: rowsOf(S1, [
+          ["What does the QA document say?", evidenceReply],
+        ]),
+      },
+    });
+
+    const baseGet = api.get.getMockImplementation();
+    const entry = await renderChat();
+
+    const button = entry.container.querySelector(
+      '[data-testid="mock-evidence-download"]'
+    );
+
+    expect(button).not.toBeNull();
+    expect(text(entry.container)).toContain("What does the QA document say?");
+
+    return { entry, button, baseGet };
+  }
+
+  test("restored evidence citation downloads via authenticated API", async () => {
+    const { entry, button, baseGet } = await openEvidenceConversation();
+
+    const expectedPath =
+      "/decisions/decision-123/attachments/attachment-456/download";
+
+    const downloadedNames = [];
+    const clickSpy = jest.spyOn(
+      HTMLAnchorElement.prototype,
+      "click"
+    ).mockImplementation(function () {
+      downloadedNames.push(this.download);
+    });
+
+    const originalCreate = window.URL.createObjectURL;
+    const originalRevoke = window.URL.revokeObjectURL;
+
+    window.URL.createObjectURL = jest.fn(() => "blob:qa-test");
+    window.URL.revokeObjectURL = jest.fn();
+
+    api.get.mockImplementation((url, config) => {
+      if (url === expectedPath) {
+        return Promise.resolve({
+          data: new Blob(["fictional QA"], { type: "text/plain" }),
+          headers: {
+            "content-disposition":
+              "attachment; filename*=UTF-8''qa%20report.txt",
+          },
+        });
+      }
+      return baseGet(url, config);
+    });
+
+    try {
+      jest.useFakeTimers();
+
+      await act(async () => {
+        button.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await flush();
+
+      expect(api.get).toHaveBeenCalledWith(
+        expectedPath,
+        { responseType: "blob" }
+      );
+      expect(window.URL.createObjectURL).toHaveBeenCalledTimes(1);
+      expect(downloadedNames).toEqual(["qa report.txt"]);
+      expect(messageCount(entry.container)).toBe(2);
+
+      act(() => {
+        jest.runOnlyPendingTimers();
+      });
+
+      expect(window.URL.revokeObjectURL).toHaveBeenCalledWith(
+        "blob:qa-test"
+      );
+    } finally {
+      jest.useRealTimers();
+      clickSpy.mockRestore();
+      window.URL.createObjectURL = originalCreate;
+      window.URL.revokeObjectURL = originalRevoke;
+    }
+  });
+
+  test("denied download displays an error and preserves chat", async () => {
+    const { entry, button, baseGet } = await openEvidenceConversation();
+
+    const expectedPath =
+      "/decisions/decision-123/attachments/attachment-456/download";
+
+    api.get.mockImplementation((url, config) => {
+      if (url === expectedPath) {
+        return Promise.reject({ response: { status: 403 } });
+      }
+      return baseGet(url, config);
+    });
+
+    await act(async () => {
+      button.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await flush();
+
+    expect(api.get).toHaveBeenCalledWith(
+      expectedPath,
+      { responseType: "blob" }
+    );
+
+    const alert = entry.container.querySelector('[role="alert"]');
+
+    expect(alert).not.toBeNull();
+    expect(alert.textContent).toContain(
+      "Could not download this document"
+    );
+
+    expect(messageCount(entry.container)).toBe(2);
+    expect(text(entry.container)).toContain(
+      "What does the QA document say?"
+    );
   });
 });

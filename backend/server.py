@@ -1999,6 +1999,7 @@ async def _evidence_context_for_chat(user_id: str, message: str) -> str:
         }
 
     payload = {
+        "decision_id": str(decision_id),
         "decision_title": str(decision.get("title") or "")[:140],
         "sources": excerpts,
         "omitted_documents": [
@@ -2081,6 +2082,67 @@ def _validate_chat_evidence_citations(reply: str, evidence_context: str) -> str:
 
         return match.group(0)
 
+    # Untrusted model-authored attachment links must never be presented
+    # as trusted document downloads. The server generates those links.
+    def remove_model_download_link(match):
+        label, target = match.group(1), match.group(2)
+        if re.search(r"/attachments/[^/\s)]+/download(?:[?#]|$)", target, re.I):
+            if re.fullmatch(r"E[1-9][0-9]*", label):
+                return f"[{label}]"
+            return "[unverified attachment link removed]"
+        return match.group(0)
+
+    reply = re.sub(
+        r"\[([^\]\n]{1,200})\]\((https?://[^)\s]+)\)",
+        remove_model_download_link,
+        reply,
+    )
+
+    reply = re.sub(
+        r"https?://[^\s<>)\]]*/attachments/[^/\s<>)\]]+/download"
+        r"(?:\?[^\s<>)\]]*)?",
+        "[unverified attachment URL removed]",
+        reply,
+        flags=re.I,
+    )
+
+    # Remove a terminal model-authored Sources list when it consists of
+    # list items. The authoritative Sources legend is appended below.
+    # Remove only terminal model-generated source lists. Never remove
+    # explanatory paragraphs, later headings, findings or recommendations.
+    model_source_headings = list(re.finditer(
+        r"(?im)^[ \t]{0,3}(?:#{1,6}[ \t]*)?"
+        r"(?:verified[ \t]+sources|sources|references)[ \t]*:?[ \t]*$",
+        reply,
+    ))
+
+    for heading in reversed(model_source_headings):
+        tail = reply[heading.end():]
+        entries = [line.strip() for line in tail.splitlines() if line.strip()]
+
+        if not entries:
+            continue
+
+        # Every remaining line must be a source-list item.
+        if not all(
+            re.fullmatch(r"(?:[-*+]|\d+[.)])\s+.+", line)
+            for line in entries
+        ):
+            continue
+
+        # Each entry must visibly identify a citation or source link.
+        # This also supports links already replaced by the safety filter.
+        if not all(
+            "[unverified attachment link removed]" in line
+            or re.search(r"\[E[1-9][0-9]*\]", line)
+            or re.search(r"\[[^\]\n]+\]\([^)]+\)", line)
+            for line in entries
+        ):
+            continue
+
+        reply = reply[:heading.start()].rstrip()
+        break
+
     cleaned = re.sub(r"\[(E[1-9][0-9]*)\]", verify, reply)
 
     if not used:
@@ -2092,7 +2154,30 @@ def _validate_chat_evidence_citations(reply: str, evidence_context: str) -> str:
         source = allowed[citation_id]
         filename = str(source.get("filename") or "document")
         filename = filename.replace("\n", " ").replace("\r", " ")[:180]
-        legend.append(f"- [{citation_id}] {filename}")
+        decision_id = str(payload.get("decision_id") or "")
+        attachment_id = str(source.get("attachment_id") or "")
+
+        # Only internal, owner-checked download routes are generated.
+        # Code spans prevent GFM URL autolinking inside untrusted filenames.
+        # Use a delimiter longer than any backtick run in the filename.
+        fence_length = 1 + max(
+            (len(match.group(0)) for match in re.finditer(r"`+", filename)),
+            default=0,
+        )
+        fence = "`" * fence_length
+        safe_filename = f"{fence} {filename} {fence}"
+        safe_id = r"[A-Za-z0-9_-]{1,128}"
+        if (
+            re.fullmatch(safe_id, decision_id)
+            and re.fullmatch(safe_id, attachment_id)
+        ):
+            route = (
+                f"/api/decisions/{decision_id}"
+                f"/attachments/{attachment_id}/download"
+            )
+            legend.append(f"- [{citation_id}]({route}) {safe_filename}")
+        else:
+            legend.append(f"- [{citation_id}] {safe_filename}")
 
     return cleaned + "\n\n" + "\n".join(legend)
 

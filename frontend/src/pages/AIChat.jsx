@@ -224,6 +224,7 @@ export default function AIChat() {
   const [sessions, setSessions] = useState([]);
   const [sessionsError, setSessionsError] = useState(null);
   const [historyError, setHistoryError] = useState(null);
+  const [attachmentDownloadError, setAttachmentDownloadError] = useState("");
 
   const scrollRef = useRef(null);
   const navigate = useNavigate();
@@ -232,6 +233,69 @@ export default function AIChat() {
   // Pending request bookkeeping is scoped to the signed-in account. Without an id there is
   // no safe scope, so nothing is stored or replayed.
   const userId = user && user.id ? user.id : null;
+
+  const downloadEvidenceAttachment = useCallback(
+    async (decisionId, attachmentId) => {
+      setAttachmentDownloadError("");
+
+      const safeId = /^[A-Za-z0-9_-]{1,128}$/;
+      if (!userId || !safeId.test(decisionId) || !safeId.test(attachmentId)) {
+        setAttachmentDownloadError("This document link is unavailable.");
+        return;
+      }
+
+      try {
+        const response = await api.get(
+          `/decisions/${decisionId}/attachments/${attachmentId}/download`,
+          { responseType: "blob" }
+        );
+
+        // Prefer the authenticated server's filename, never AI-generated text.
+        const disposition = response.headers?.["content-disposition"] || "";
+        let filename = "document";
+
+        const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+        const ordinary = disposition.match(/filename="?([^";]+)"?/i);
+
+        try {
+          if (encoded) {
+            filename = decodeURIComponent(encoded[1]);
+          } else if (ordinary) {
+            filename = ordinary[1];
+          }
+        } catch {
+          filename = "document";
+        }
+
+        filename = filename
+          .split(/[\/\\]/)
+          .pop()
+          .replace(/[\x00-\x1f\x7f]/g, "")
+          .trim() || "document";
+
+        const url = window.URL.createObjectURL(response.data);
+
+        try {
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = filename;
+          document.body.appendChild(link);
+          try {
+            link.click();
+          } finally {
+            link.remove();
+          }
+        } finally {
+          window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+        }
+      } catch {
+        setAttachmentDownloadError(
+          "Could not download this document. Check your access and try again."
+        );
+      }
+    },
+    [userId]
+  );
 
   // Monotonic view token. Every asynchronous result captures the value it started under and
   // refuses to write conversation state if the user has since switched conversation,
@@ -764,6 +828,14 @@ export default function AIChat() {
                 </div>
               </div>
             )}
+            {attachmentDownloadError && (
+              <div
+                role="alert"
+                className="mb-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200"
+              >
+                {attachmentDownloadError}
+              </div>
+            )}
             {messages.map((m, i) => (
               <div
                 key={m.key || i}
@@ -801,7 +873,9 @@ export default function AIChat() {
                   }`}
                 >
                   {m.role === "assistant" ? (
-                    <Markdown>{m.content}</Markdown>
+                    <Markdown onAttachmentDownload={downloadEvidenceAttachment}>
+                      {m.content}
+                    </Markdown>
                   ) : (
                     <span className="whitespace-pre-wrap break-words">
                       {m.content}

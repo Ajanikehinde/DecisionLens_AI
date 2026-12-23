@@ -79,11 +79,46 @@ const MD = {
   ),
 };
 
-export default function Markdown({ children, className = "" }) {
+const ATTACHMENT_ROUTE =
+  /^\/api\/decisions\/([A-Za-z0-9_-]{1,128})\/attachments\/([A-Za-z0-9_-]{1,128})\/download$/;
+
+export default function Markdown({
+  children,
+  className = "",
+  onAttachmentDownload,
+}) {
   if (!children || !String(children).trim()) return null;
+
+  const components = onAttachmentDownload
+    ? {
+        ...MD,
+        a: ({ children: linkChildren, href }) => {
+          const match =
+            typeof href === "string"
+              ? ATTACHMENT_ROUTE.exec(href)
+              : null;
+
+          if (!match) {
+            return <MD.a href={href}>{linkChildren}</MD.a>;
+          }
+
+          return (
+            <button
+              type="button"
+              onClick={() => onAttachmentDownload(match[1], match[2])}
+              className="text-violet-300 underline underline-offset-2 hover:text-violet-200 cursor-pointer"
+              title="Download supporting attachment"
+            >
+              {linkChildren}
+            </button>
+          );
+        },
+      }
+    : MD;
+
   return (
     <div className={`text-[13px] leading-relaxed break-words ${className}`}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MD}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
         {children}
       </ReactMarkdown>
     </div>
